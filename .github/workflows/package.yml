@@ -1,0 +1,141 @@
+# Builds ready-to-run packages for Windows, Linux and macOS.
+#
+# Run by hand (Actions > Package > Run workflow): the packages are attached to the run.
+# Push a tag such as v0.1.0: they are also published as a GitHub release.
+name: Package
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            # No Visual C++ runtime needed on the user's machine.
+            rustflags: -C target-feature=+crt-static
+          # An older Ubuntu, so that the programs also run on older distributions.
+          - name: linux-x64
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+          - name: macos-universal
+            os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      TARGETS: ${{ matrix.targets }}
+      PACKAGE: lithoview-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add $TARGETS
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
+
+      - name: Test
+        run: cargo test --release --locked --workspace --target "${TARGETS%% *}"
+
+      - name: Build
+        run: |
+          for target in $TARGETS; do
+            cargo build --release --locked --workspace --target "$target"
+          done
+
+      - name: Collect files
+        run: |
+          mkdir -p "dist/$PACKAGE"
+          for program in lithoview lithoview-gui; do
+            if [ "$RUNNER_OS" = macOS ]; then
+              lipo -create -output "dist/$PACKAGE/$program" target/*-apple-darwin/release/$program
+              codesign --force --sign - "dist/$PACKAGE/$program"
+            elif [ "$RUNNER_OS" = Windows ]; then
+              cp "target/$TARGETS/release/$program.exe" "dist/$PACKAGE/"
+            else
+              cp "target/$TARGETS/release/$program" "dist/$PACKAGE/"
+            fi
+          done
+          cp -R README.md LICENSE NOTICE docs "dist/$PACKAGE/"
+          python3 tools/third_party_licenses.py "dist/$PACKAGE/THIRD-PARTY-LICENSES.txt"
+
+      - name: Try the packaged program
+        run: |
+          program="$PWD/dist/$PACKAGE/lithoview"
+          cd "$RUNNER_TEMP"
+          "$program" --version
+          "$program" demo -o demo.gds --columns 8 --rows 8
+          "$program" info demo.gds
+          "$program" view3d demo.gds -o demo.png
+          "$program" export demo.gds -o demo.html
+          test -s demo.png && test -s demo.html
+
+      - name: Pack
+        run: |
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$PACKAGE.zip" "$PACKAGE"
+          else
+            tar -czf "$PACKAGE.tar.gz" "$PACKAGE"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" * --verify-tag --generate-notes
