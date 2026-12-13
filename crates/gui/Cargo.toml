@@ -1,0 +1,20 @@
+[package]
+name = "lithoview-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Graphical viewer for the litho-core GDSII renderer"
+
+[dependencies]
+litho-core.workspace = true
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
+glam = "0.30"
+rayon = "1"
+rfd = { version = "0.18", default-features = false }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }

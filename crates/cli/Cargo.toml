@@ -1,0 +1,13 @@
+[package]
+name = "lithoview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line and MCP server for the litho-core GDSII renderer"
+
+[dependencies]
+litho-core.workspace = true
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -1,0 +1,33 @@
+{
+  "name": "ihp-sg13g2",
+  "description": "IHP SG13G2 130 nm BiCMOS, 5 thin + 2 thick metals. BEOL heights from the open PDK cross-section script; poly and well values are typical.",
+  "gate_oxide": 0.003,
+  "mim_dielectric": 0.04,
+  "substrate": 1.0,
+  "bare_active": "n",
+  "layers": [
+    { "id": "dnwell", "name": "Buried N layer (nBuLay)", "kind": "deep_well", "thickness": 2.0, "color": "#9900e6", "gds": ["32/0"] },
+    { "id": "pwell", "name": "P-well", "kind": "well", "thickness": 1.0, "color": "#802626", "gds": ["46/0"] },
+    { "id": "nwell", "name": "N-well", "kind": "well", "thickness": 1.1, "color": "#8c8ca6", "gds": ["31/0"] },
+    { "id": "active", "name": "Active mask (Activ)", "kind": "active", "thickness": 0.4, "color": "#ffff00", "gds": ["1/0"], "visible": false },
+    { "id": "nimplant", "name": "N+ implant mask (nSD)", "kind": "implant", "thickness": 0.12, "color": "#00cc66", "gds": ["7/0"], "visible": false },
+    { "id": "pimplant", "name": "P+ implant mask (pSD)", "kind": "implant", "thickness": 0.12, "color": "#bf4026", "gds": ["14/0"], "visible": false },
+    { "id": "poly", "name": "Poly (GatPoly)", "kind": "poly", "thickness": 0.16, "color": "#ff3333", "gds": ["5/0"] },
+    { "id": "contact", "name": "Contact (Cont)", "kind": "contact", "thickness": 0.48, "color": "#ffff00", "gds": ["6/0"] },
+    { "id": "met1", "name": "Metal 1", "kind": "metal", "thickness": 0.42, "color": "#39bfff", "gds": ["8/0"] },
+    { "id": "via1", "name": "Via 1", "kind": "via", "thickness": 0.54, "color": "#ff00ff", "gds": ["19/0"] },
+    { "id": "met2", "name": "Metal 2", "kind": "metal", "thickness": 0.49, "color": "#ff00ff", "gds": ["10/0"] },
+    { "id": "via2", "name": "Via 2", "kind": "via", "thickness": 0.54, "color": "#333399", "gds": ["29/0"] },
+    { "id": "met3", "name": "Metal 3", "kind": "metal", "thickness": 0.49, "color": "#333399", "gds": ["30/0"] },
+    { "id": "via3", "name": "Via 3", "kind": "via", "thickness": 0.54, "color": "#ffe6bf", "gds": ["49/0"] },
+    { "id": "met4", "name": "Metal 4", "kind": "metal", "thickness": 0.49, "color": "#ffe6bf", "gds": ["50/0"] },
+    { "id": "via4", "name": "Via 4", "kind": "via", "thickness": 0.54, "color": "#00ffff", "gds": ["66/0"] },
+    { "id": "met5", "name": "Metal 5", "kind": "metal", "thickness": 0.49, "color": "#00ffff", "gds": ["67/0"] },
+    { "id": "mim5", "name": "MiM plate on M5", "kind": "mim", "thickness": 0.15, "color": "#ff8000", "gds": ["36/0"] },
+    { "id": "via5", "name": "TopVia 1 (incl. Vmim)", "kind": "via", "thickness": 0.85, "color": "#d9cc00", "gds": ["125/0", "129/0"] },
+    { "id": "met6", "name": "TopMetal 1", "kind": "metal", "thickness": 2.0, "color": "#d9cc00", "gds": ["126/0"] },
+    { "id": "via6", "name": "TopVia 2", "kind": "via", "thickness": 2.8, "color": "#ffbff2", "gds": ["133/0"] },
+    { "id": "met7", "name": "TopMetal 2", "kind": "metal", "thickness": 3.0, "color": "#ffbff2", "gds": ["134/0"] },
+    { "id": "pad", "name": "Pad opening (Passiv)", "kind": "pad", "thickness": 1.9, "color": "#ffffff", "gds": ["9/0"], "visible": false }
+  ]
+}

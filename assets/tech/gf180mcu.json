@@ -1,0 +1,28 @@
+{
+  "name": "gf180mcu",
+  "description": "GlobalFoundries GF180MCU, 5 metals. Heights from the open PDK (magic tech file); well depths are typical values.",
+  "gate_oxide": 0.008,
+  "mim_dielectric": 0.04,
+  "substrate": 1.0,
+  "layers": [
+    { "id": "dnwell", "name": "Deep N-well", "kind": "deep_well", "thickness": 2.0, "color": "#9900e6", "gds": ["12/0"] },
+    { "id": "pwell", "name": "P-well (LVPWELL)", "kind": "well", "thickness": 1.1, "color": "#802626", "gds": ["204/0"] },
+    { "id": "nwell", "name": "N-well", "kind": "well", "thickness": 1.2, "color": "#8c8ca6", "gds": ["21/0"] },
+    { "id": "active", "name": "Active mask (COMP)", "kind": "active", "thickness": 0.3, "color": "#ffff00", "gds": ["22/0"], "visible": false },
+    { "id": "nimplant", "name": "N+ implant mask", "kind": "implant", "thickness": 0.15, "color": "#00cc66", "gds": ["32/0"], "visible": false },
+    { "id": "pimplant", "name": "P+ implant mask", "kind": "implant", "thickness": 0.15, "color": "#bf4026", "gds": ["31/0"], "visible": false },
+    { "id": "poly", "name": "Poly2", "kind": "poly", "thickness": 0.2, "color": "#ff3333", "gds": ["30/0"] },
+    { "id": "contact", "name": "Contact", "kind": "contact", "thickness": 0.71, "color": "#ffff00", "gds": ["33/0"] },
+    { "id": "met1", "name": "Metal 1", "kind": "metal", "thickness": 0.55, "color": "#39bfff", "gds": ["34/0"] },
+    { "id": "via1", "name": "Via 1", "kind": "via", "thickness": 0.6, "color": "#ff00ff", "gds": ["35/0"] },
+    { "id": "met2", "name": "Metal 2", "kind": "metal", "thickness": 0.55, "color": "#ff00ff", "gds": ["36/0"] },
+    { "id": "via2", "name": "Via 2", "kind": "via", "thickness": 0.6, "color": "#333399", "gds": ["38/0"] },
+    { "id": "met3", "name": "Metal 3", "kind": "metal", "thickness": 0.55, "color": "#333399", "gds": ["42/0"] },
+    { "id": "via3", "name": "Via 3", "kind": "via", "thickness": 0.6, "color": "#ffe6bf", "gds": ["40/0"] },
+    { "id": "met4", "name": "Metal 4", "kind": "metal", "thickness": 0.55, "color": "#ffe6bf", "gds": ["46/0"] },
+    { "id": "mim4", "name": "MiM plate on M4 (FuseTop)", "kind": "mim", "thickness": 0.15, "color": "#ff8000", "gds": ["75/0"] },
+    { "id": "via4", "name": "Via 4", "kind": "via", "thickness": 0.6, "color": "#00ffff", "gds": ["41/0"] },
+    { "id": "met5", "name": "Metal 5", "kind": "metal", "thickness": 1.0025, "color": "#00ffff", "gds": ["81/0"] },
+    { "id": "pad", "name": "Pad opening", "kind": "pad", "thickness": 0.6, "color": "#ffffff", "gds": ["37/0"], "visible": false }
+  ]
+}

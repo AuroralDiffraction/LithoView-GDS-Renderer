@@ -1,0 +1,6 @@
+/target
+/out
+/samples/*.gds
+/samples/*.gds.gz
+*.glb
+/samples/*.layermap
