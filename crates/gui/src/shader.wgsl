@@ -1,6 +1,7 @@
 struct Solid {
   color: vec4f, // rgb, 3D opacity
   z: vec4f,     // z0, z1 (scaled um), 2D opacity, fade radius (0: none)
+  slope: vec4f, // knee z (scaled um), run in dbu, tan(sidewall), unused
 }
 struct Globals {
   view_proj: mat4x4f,
@@ -35,18 +36,25 @@ fn corner(p: vec2f, i0: vec4f, i1: vec2f) -> vec2f {
 
 struct VIn {
   @location(0) xy: vec2f,
-  @location(1) tag: vec4<u32>,  // solid, top
+  @location(1) tag: vec4<u32>,  // solid, role (0 bottom, 1 knee, 2 top), slope wall
   @location(2) n: vec2f,
   @location(3) i0: vec4f,       // a, b, c, d
   @location(4) i1: vec2f,       // translation
+  @location(5) inset: vec2f,
+  @location(6) limit: f32,
 }
 
 @vertex fn mesh3(v: VIn) -> Out {
   let s = g.solids[v.tag.x];
-  let p = vec4f(corner(v.xy, v.i0, v.i1), select(s.z.x, s.z.y, v.tag.y == 1u), 1.0);
-  var n = vec3f(0.0, 0.0, select(-1.0, 1.0, v.tag.y == 1u));
+  let role = v.tag.y;
+  let run = select(s.slope.y, min(s.slope.y, v.limit), s.slope.y > 0.0);
+  let xy = v.xy + v.inset * run;
+  let z = select(s.z.x, select(s.slope.x, s.z.y, role > 1u), role > 0u);
+  let p = vec4f(corner(xy, v.i0, v.i1), z, 1.0);
+  var n = vec3f(0.0, 0.0, select(-1.0, 1.0, role == 2u));
   if (dot(v.n, v.n) > 0.1) {
-    n = vec3f(normalize(corner(v.n, v.i0, vec2f(0.0))), 0.0);
+    let outward = normalize(corner(v.n, v.i0, vec2f(0.0)));
+    n = select(vec3f(outward, 0.0), normalize(vec3f(outward, s.slope.z)), v.tag.z == 1u);
   }
   var o: Out;
   o.pos = order(g.view_proj * p, v.tag.x);

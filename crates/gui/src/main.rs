@@ -10,13 +10,13 @@ use gpu::{Frame3, Gpu, Pane};
 use litho_core::cpu2d::{self, Opts2d};
 use litho_core::cpu3d::{self, Opts3d};
 use litho_core::export::{write_model, Instancing, ModelOpts};
+use litho_core::gds::LayerKey;
 use litho_core::geom::Rect;
 use litho_core::html;
 use litho_core::image::{length_label, nice};
+use litho_core::pick::{Look, Mover};
 use litho_core::section::{self, Section, SectionOpts, OXIDE, SILICON, STI};
 use litho_core::session::{OpenOpts, Session};
-use litho_core::gds::LayerKey;
-use litho_core::pick::{Look, Mover};
 use litho_core::tech::Kind;
 use litho_core::walk::{Camera, View2};
 use std::path::{Path, PathBuf};
@@ -70,9 +70,25 @@ fn main() -> eframe::Result {
             let rs = cc.wgpu_render_state.as_ref().ok_or("this program needs a GPU that supports wgpu")?;
             let gpu = Gpu::new(rs);
             let (p2, p3) = (gpu.pane(rs), gpu.pane(rs));
-            let mut app = App { gpu, p2, p3, doc: None, job: None, status: "Open a GDSII file, or drop one here".into(), error: None,
-                layout: Layout::All, tool: Tool::Pan, shot, frames: 0, start: demo_view, translucent, cell_filter: String::new(), play,
-                map: None, masks_open: false };
+            let mut app = App {
+                gpu,
+                p2,
+                p3,
+                doc: None,
+                job: None,
+                status: "Open a GDSII file, or drop one here".into(),
+                error: None,
+                layout: Layout::All,
+                tool: Tool::Pan,
+                shot,
+                frames: 0,
+                start: demo_view,
+                translucent,
+                cell_filter: String::new(),
+                play,
+                map: None,
+                masks_open: false,
+            };
             if let Some(f) = file {
                 app.load(f, OpenOpts { layermap, ..Default::default() }, &cc.egui_ctx);
             }
@@ -166,8 +182,7 @@ impl MapEditor {
                 (k, name, n, id)
             })
             .collect();
-        let mut choices: Vec<(String, String)> =
-            t.layers.iter().filter(|l| l.kind != Kind::Marker && !l.kind.derived()).map(|l| (l.id.clone(), l.name.clone())).collect();
+        let mut choices: Vec<(String, String)> = t.layers.iter().filter(|l| l.kind != Kind::Marker && !l.kind.derived()).map(|l| (l.id.clone(), l.name.clone())).collect();
         let more = litho_core::Tech::generic(12, true, true);
         for l in more.layers.iter().filter(|l| !l.kind.derived()) {
             if !choices.iter().any(|c| c.0 == l.id) {
@@ -207,7 +222,12 @@ impl Doc {
     fn new(s: Session) -> Doc {
         let e = s.scene.extent();
         let y = e.center().1;
-        let empty = Section { from: [0.0; 2], to: [0.0; 2], length: 0.0, slabs: vec![] };
+        let empty = Section {
+            from: [0.0; 2],
+            to: [0.0; 2],
+            length: 0.0,
+            slabs: vec![],
+        };
         let cam = cpu3d::default_camera(&s.scene, s.scene.visible_mask(false), None, 30.0, 35.0, 1.0, 1.4);
         Doc {
             center: e.center(),
@@ -336,7 +356,9 @@ impl App {
         let Some(d) = &self.doc else { return };
         let sc = &d.s.scene;
         let name = format!("{}.{ext}", sc.lib.cells[sc.top].name);
-        let Some(path) = rfd::FileDialog::new().set_file_name(name).add_filter(ext, &[ext]).save_file() else { return };
+        let Some(path) = rfd::FileDialog::new().set_file_name(name).add_filter(ext, &[ext]).save_file() else {
+            return;
+        };
         // The scene shares the parsed file, so this copy is cheap compared with the export.
         let (sc, cam, substrate) = (sc.clone(), d.cam, d.substrate);
         self.status = format!("Writing {} ...", path.display());
@@ -349,7 +371,14 @@ impl App {
                         std::fs::write(&path, b)?;
                     }
                     _ => {
-                        let o = ModelOpts { mask, region: None, z_scale: cam.z_scale, substrate, instancing: Instancing::Auto, max_triangles: 20_000_000 };
+                        let o = ModelOpts {
+                            mask,
+                            region: None,
+                            z_scale: cam.z_scale,
+                            substrate,
+                            instancing: Instancing::Auto,
+                            max_triangles: 20_000_000,
+                        };
                         let i = write_model(&sc, &path, &o)?;
                         return Ok(format!("Wrote {} ({} objects, {} triangles)", path.display(), i.objects, i.triangles));
                     }
@@ -383,14 +412,29 @@ impl App {
                         // Same window as on screen, at print resolution.
                         let (hw, hh) = (360.0 / scale, 240.0 / scale);
                         let region = Rect::new(center.0 - hw, center.1 - hh, center.0 + hw, center.1 + hh);
-                        let o = Opts2d { width: w, height: h, region: Some(region), background: BG, mask: sc.visible_mask(true), min_px: 2.0, decorations: true };
+                        let o = Opts2d {
+                            width: w,
+                            height: h,
+                            region: Some(region),
+                            background: BG,
+                            mask: sc.visible_mask(true),
+                            min_px: 2.0,
+                            decorations: true,
+                        };
                         std::fs::write(&path, cpu2d::render(&sc, &o).png()?)?;
                     }
                     Layout::Cut => {
                         let mask = sc.visible_mask(false);
                         let (a, b) = sub_line(cut, window, sc.dbu());
                         let s = section::cut(&sc, a, b, mask, None);
-                        let o = SectionOpts { width: 1800, height: 800, background: [250, 250, 248], z_scale: None, decorations: true, z: sc.z_range(mask) };
+                        let o = SectionOpts {
+                            width: 1800,
+                            height: 800,
+                            background: [250, 250, 248],
+                            z_scale: None,
+                            decorations: true,
+                            z: sc.z_range(mask),
+                        };
                         if path.extension().is_some_and(|e| e == "svg") {
                             std::fs::write(&path, section::render_svg(&sc, &s, &o))?;
                         } else {
@@ -398,8 +442,19 @@ impl App {
                         }
                     }
                     _ => {
-                        let o = Opts3d { width: w, height: h, camera: cam, background: BG, mask: sc.visible_mask(false), min_px: 2.0, aa: 2, translucent: sc.tech.translucent,
-                            substrate, region: None, cut: cut3d.then_some(cut) };
+                        let o = Opts3d {
+                            width: w,
+                            height: h,
+                            camera: cam,
+                            background: BG,
+                            mask: sc.visible_mask(false),
+                            min_px: 2.0,
+                            aa: 2,
+                            translucent: sc.tech.translucent,
+                            substrate,
+                            region: None,
+                            cut: cut3d.then_some(cut),
+                        };
                         std::fs::write(&path, cpu3d::render(&sc, &o).png()?)?;
                     }
                 }
@@ -462,7 +517,8 @@ impl App {
                     d.set_cut((c.0, r.y0), (c.0, r.y1));
                 }
                 ui.checkbox(&mut d.cut3d, "Cut 3D").on_hover_text("Open the 3D view along the section line (X)");
-                ui.checkbox(&mut d.s.scene.tech.translucent, "Translucent").on_hover_text("See through the layers (T). Set the opacity of each one in the layer panel.");
+                ui.checkbox(&mut d.s.scene.tech.translucent, "Translucent")
+                    .on_hover_text("See through the layers (T). Set the opacity of each one in the layer panel.");
                 ui.menu_button("3D options", |ui| {
                     ui.checkbox(&mut d.look.fade, "Fade layers near the camera").on_hover_text("They become translucent, so that you can zoom in past them");
                     ui.checkbox(&mut d.substrate, "Silicon substrate");
@@ -484,7 +540,10 @@ impl App {
         ui.separator();
         if ui.button("Load stack…").clicked() {
             if let Some(p) = rfd::FileDialog::new().add_filter("Process stack", &["json"]).pick_file() {
-                load = Some(OpenOpts { tech: Some(p.display().to_string()), ..Default::default() });
+                load = Some(OpenOpts {
+                    tech: Some(p.display().to_string()),
+                    ..Default::default()
+                });
             }
         }
         if ui.button("Load layer map (Virtuoso, .lyp)…").on_hover_text("Rows of: layer name, purpose, stream number, datatype").clicked() {
@@ -518,19 +577,24 @@ impl App {
         let name = d.s.lib.cells[d.s.top].name.clone();
         let mut pick = None;
         let filter = &mut self.cell_filter;
-        egui::ComboBox::from_id_salt("cell").selected_text(name).width(240.0).height(420.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show_ui(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(filter).hint_text("Filter cells"));
-            let c = d.s.cells(filter, 200);
-            for x in c["cells"].as_array().into_iter().flatten() {
-                let n = x["name"].as_str().unwrap_or("");
-                if ui.selectable_label(false, n).clicked() {
-                    pick = Some(n.to_string());
+        egui::ComboBox::from_id_salt("cell")
+            .selected_text(name)
+            .width(240.0)
+            .height(420.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.add(egui::TextEdit::singleline(filter).hint_text("Filter cells"));
+                let c = d.s.cells(filter, 200);
+                for x in c["cells"].as_array().into_iter().flatten() {
+                    let n = x["name"].as_str().unwrap_or("");
+                    if ui.selectable_label(false, n).clicked() {
+                        pick = Some(n.to_string());
+                    }
                 }
-            }
-            if c["total"].as_u64() > Some(200) {
-                ui.weak("Type to narrow the list");
-            }
-        });
+                if c["total"].as_u64() > Some(200) {
+                    ui.weak("Type to narrow the list");
+                }
+            });
         if let Some(n) = pick {
             egui::Popup::close_all(ui.ctx());
             if d.s.set_cell(&n).is_ok() {
@@ -568,7 +632,15 @@ impl App {
         let colors: Vec<&str> = d.s.scene.tech.layers.iter().map(|l| l.color.as_str()).collect();
         let key = format!("{w} {h} {mask:x} {} {}", d.s.top, colors.concat());
         if d.mini.as_ref().is_none_or(|m| m.0 != key) {
-            let o = Opts2d { width: w, height: h, region: Some(e), background: [12, 14, 18], mask, min_px: 2.0, decorations: false };
+            let o = Opts2d {
+                width: w,
+                height: h,
+                region: Some(e),
+                background: [12, 14, 18],
+                mask,
+                min_px: 2.0,
+                decorations: false,
+            };
             let img = cpu2d::render(&d.s.scene, &o);
             let img = egui::ColorImage::from_rgb([w, h], img.px.as_flattened());
             d.mini = Some((key, ui.ctx().load_texture("minimap", img, egui::TextureOptions::LINEAR)));
@@ -622,7 +694,9 @@ impl App {
 
     /// Table of all GDS layers in the file and the generic layers they stand for.
     fn map_window(&mut self, ctx: &egui::Context) {
-        let (Some(m), Some(d)) = (&mut self.map, &mut self.doc) else { return };
+        let (Some(m), Some(d)) = (&mut self.map, &mut self.doc) else {
+            return;
+        };
         let (mut open, mut apply, mut load) = (true, false, false);
         egui::Window::new("Layer assignment").open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
             ui.label("Tell LithoView which mask each GDS layer is. Device regions, the p-well and all heights follow from that.");
@@ -716,8 +790,11 @@ impl App {
             let n = d.s.scene.tech.layers.len();
             let show = d.show_unmapped;
             // Bodies from top to bottom, then the masks they were computed from.
-            let order: Vec<usize> = (0..n).rev().filter(|&i| !d.s.scene.tech.layers[i].kind.flat())
-                .chain((0..n).rev().filter(|&i| matches!(d.s.scene.tech.layers[i].kind, Kind::Active | Kind::Implant))).collect();
+            let order: Vec<usize> = (0..n)
+                .rev()
+                .filter(|&i| !d.s.scene.tech.layers[i].kind.flat())
+                .chain((0..n).rev().filter(|&i| matches!(d.s.scene.tech.layers[i].kind, Kind::Active | Kind::Implant)))
+                .collect();
             let mut section = "";
             let glass = d.s.scene.tech.translucent;
             if glass {
@@ -786,7 +863,11 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let t = egui::Label::new(&l.name).truncate().sense(Sense::click());
-                            let from = if l.kind.derived() || l.gds.is_empty() { "computed from the masks".into() } else { format!("GDS {}", l.gds.join(", ")) };
+                            let from = if l.kind.derived() || l.gds.is_empty() {
+                                "computed from the masks".into()
+                            } else {
+                                format!("GDS {}", l.gds.join(", "))
+                            };
                             let tip = format!("{} ({from}). Double-click to show only this layer.", l.id);
                             if ui.add(t).on_hover_text(tip).double_clicked() {
                                 solo = Some(i);
@@ -794,6 +875,29 @@ impl App {
                         });
                     });
                 });
+                if !l.kind.flat() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        let sw = egui::DragValue::new(&mut l.sidewall_deg).range(-79.9..=79.9).speed(0.1).max_decimals(2).suffix("°");
+                        if ui
+                            .add_sized([68.0, 18.0], sw)
+                            .on_hover_text("Sidewall angle from vertical. 0 is vertical. A positive angle insets the top; the drawn polygon is the bottom face.")
+                            .changed()
+                        {
+                            restack = Some(i);
+                        }
+                        let mut depth = l.etch_depth_um.unwrap_or(l.thickness);
+                        let dv = egui::DragValue::new(&mut depth).range(0.001..=l.thickness.max(0.001)).speed(0.001).max_decimals(4).suffix(" µm etch");
+                        if ui
+                            .add_sized([96.0, 18.0], dv)
+                            .on_hover_text("Depth of the sloped step from the top. The rest of the thickness stays a vertical foot. Full thickness slopes the whole body.")
+                            .changed()
+                        {
+                            l.etch_depth_um = if depth < l.thickness - 1e-6 { Some(depth) } else { None };
+                            restack = Some(i);
+                        }
+                    });
+                }
             }
             let k = d.s.scene.tech.layers.iter().enumerate().filter(|(i, l)| present[*i] && l.kind == Kind::Marker).count();
             if k > 0 {
@@ -840,7 +944,9 @@ impl App {
     }
 
     fn top_view(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let (Some(d), Some(rs)) = (&mut self.doc, frame.wgpu_render_state()) else { return };
+        let (Some(d), Some(rs)) = (&mut self.doc, frame.wgpu_render_state()) else {
+            return;
+        };
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return;
@@ -951,7 +1057,10 @@ impl App {
 
         let size = ((rect.width() as f64 * ppp) as u32, (rect.height() as f64 * ppp) as u32);
         let (hw, hh) = (rect.width() as f64 / d.scale / 2.0, rect.height() as f64 / d.scale / 2.0);
-        let view = View2 { rect: Rect::new(d.center.0 - hw, d.center.1 - hh, d.center.0 + hw, d.center.1 + hh), px_per_dbu: d.scale * ppp };
+        let view = View2 {
+            rect: Rect::new(d.center.0 - hw, d.center.1 - hh, d.center.0 + hw, d.center.1 + hh),
+            px_per_dbu: d.scale * ppp,
+        };
         let sc = &d.s.scene;
         let id = self.gpu.draw2(rs, &mut self.p2, sc, &view, sc.visible_mask(true), size, BG);
         let paint = ui.painter_at(rect);
@@ -1041,18 +1150,36 @@ impl App {
         let fill = |t0, t1, z0, z1, c: Color32| {
             paint.rect_filled(egui::Rect::from_min_max(Pos2::new(x(t0), y(z1)), Pos2::new(x(t1).max(x(t0) + 0.5), y(z0))), 0.0, c);
         };
+        let trap = |b: &litho_core::section::Slab, c: Color32| {
+            paint.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(x(b.t0), y(b.z0)),
+                    Pos2::new(x(b.t1).max(x(b.t0) + 0.5), y(b.z0)),
+                    Pos2::new(x(b.t1_top).max(x(b.t0_top) + 0.5), y(b.z1)),
+                    Pos2::new(x(b.t0_top), y(b.z1)),
+                ],
+                c,
+                egui::Stroke::NONE,
+            ));
+        };
         paint.rect_filled(rect, 0.0, rgb(litho_core::image::mix(BG, OXIDE, 0.22)));
         fill(0.0, s.length, lo, 0.0f64.min(hi), rgb(STI));
         fill(0.0, s.length, lo, (-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
         for b in &s.slabs {
-            fill(b.t0, b.t1, b.z0, b.z1, rgb(sc.tech.rgb(sc.solids[b.solid].layer)));
+            trap(b, rgb(sc.tech.rgb(sc.solids[b.solid].layer)));
         }
         // Height ticks
         let step = nice((hi - lo) / 5.0);
         let mut z = (lo / step).ceil() * step;
         while z < hi {
             paint.line_segment([Pos2::new(rect.left(), y(z)), Pos2::new(rect.left() + 6.0, y(z))], Stroke::new(1.0, Color32::WHITE));
-            paint.text(Pos2::new(rect.left() + 9.0, y(z)), Align2::LEFT_CENTER, format!("{:.2}", if z.abs() < step * 0.01 { 0.0 } else { z }), FontId::proportional(11.0), Color32::from_gray(225));
+            paint.text(
+                Pos2::new(rect.left() + 9.0, y(z)),
+                Align2::LEFT_CENTER,
+                format!("{:.2}", if z.abs() < step * 0.01 { 0.0 } else { z }),
+                FontId::proportional(11.0),
+                Color32::from_gray(225),
+            );
             z += step;
         }
         scale_bar(&paint, rect, 48.0, w / s.length.max(1e-9));
@@ -1067,7 +1194,9 @@ impl App {
     }
 
     fn view3(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let (Some(d), Some(rs)) = (&mut self.doc, frame.wgpu_render_state()) else { return };
+        let (Some(d), Some(rs)) = (&mut self.doc, frame.wgpu_render_state()) else {
+            return;
+        };
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return;
@@ -1081,7 +1210,13 @@ impl App {
         }
         let mask = d.s.scene.visible_mask(false);
         {
-            let m = Mover { sc: &d.s.scene, mask, size: (rect.width() as f64, rect.height() as f64), cut: d.plane.map(|p| (p, &d.section3)), look: d.look };
+            let m = Mover {
+                sc: &d.s.scene,
+                mask,
+                size: (rect.width() as f64, rect.height() as f64),
+                cut: d.plane.map(|p| (p, &d.section3)),
+                look: d.look,
+            };
             let at = |p: Pos2| ((p.x - rect.center().x) as f64, (p.y - rect.center().y) as f64);
             let cam = &mut d.cam;
             let shift = ui.input(|i| i.modifiers.shift);
@@ -1164,7 +1299,11 @@ impl App {
                 d.cam.target.x += uy * t;
                 d.cam.target.y -= ux * t;
             }
-            if side > 0.0 { [p, q] } else { [q, p] }
+            if side > 0.0 {
+                [p, q]
+            } else {
+                [q, p]
+            }
         });
         if let Some([a, b]) = cut {
             let px = d.s.scene.dbu() / per_px;
@@ -1178,8 +1317,13 @@ impl App {
         d.plane = cut;
         let ppp = ui.ctx().pixels_per_point();
         let size = ((rect.width() * ppp) as u32, (rect.height() * ppp) as u32);
-        let f = Frame3 { camera: d.cam, substrate: d.substrate, look: d.look,
-            trench: if d.s.scene.tech.translucent { d.trench } else { 0.9 }, cut: cut.map(|c| (c, &d.section3)) };
+        let f = Frame3 {
+            camera: d.cam,
+            substrate: d.substrate,
+            look: d.look,
+            trench: if d.s.scene.tech.translucent { d.trench } else { 0.9 },
+            cut: cut.map(|c| (c, &d.section3)),
+        };
         let id = self.gpu.draw3(rs, &mut self.p3, &d.s.scene, &f, mask, size, BG);
         let paint = ui.painter_at(rect);
         paint.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -1192,8 +1336,12 @@ impl App {
             }
         }
         if resp.hovered() {
-            tag(&paint, rect.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM,
-                "Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom, double-click to centre");
+            tag(
+                &paint,
+                rect.left_bottom() + Vec2::new(8.0, -8.0),
+                Align2::LEFT_BOTTOM,
+                "Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom, double-click to centre",
+            );
         }
         let r = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-232.0, 4.0), Vec2::new(228.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
@@ -1276,10 +1424,18 @@ impl Play {
                 None => steps.push_back(t.to_string()),
             }
         }
-        Play { steps, at: Pos2::ZERO, shift: false, times: vec![], last: std::time::Instant::now() }
+        Play {
+            steps,
+            at: Pos2::ZERO,
+            shift: false,
+            times: vec![],
+            last: std::time::Instant::now(),
+        }
     }
     fn next(&mut self, input: &mut egui::RawInput) {
-        let Some(s) = self.steps.pop_front() else { return };
+        let Some(s) = self.steps.pop_front() else {
+            return;
+        };
         self.times.push(self.last.elapsed().as_secs_f32() * 1000.0);
         self.last = std::time::Instant::now();
         let w: Vec<&str> = s.split_whitespace().collect();
@@ -1291,7 +1447,9 @@ impl Play {
         }
         let modifiers = egui::Modifiers { shift: self.shift, ..Default::default() };
         // The real pointer would fight with the script.
-        input.events.retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::PointerButton { .. } | egui::Event::ModifiersChanged(_)));
+        input
+            .events
+            .retain(|e| !matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::PointerButton { .. } | egui::Event::ModifiersChanged(_)));
         input.events.push(egui::Event::ModifiersChanged(modifiers));
         match w[0] {
             "move" => {
@@ -1339,7 +1497,10 @@ impl eframe::App for App {
             let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
             match (&self.doc, ext.as_str()) {
                 (Some(d), "json") => {
-                    let o = OpenOpts { tech: Some(p.display().to_string()), ..Default::default() };
+                    let o = OpenOpts {
+                        tech: Some(p.display().to_string()),
+                        ..Default::default()
+                    };
                     self.load(d.s.path.clone(), o, &ctx);
                 }
                 (Some(d), e) if !["gds", "gds2", "gdsii", "gz"].contains(&e) => {
@@ -1390,11 +1551,19 @@ impl eframe::App for App {
                 Layout::Three => self.view3(ui, frame),
                 Layout::All => {
                     let h = ui.available_height();
-                    egui::Panel::bottom("section").resizable(true).default_size(h * 0.32).size_range(80.0..=h * 0.7)
-                        .frame(egui::Frame::NONE).show(ui, |ui| self.section_view(ui));
+                    egui::Panel::bottom("section")
+                        .resizable(true)
+                        .default_size(h * 0.32)
+                        .size_range(80.0..=h * 0.7)
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| self.section_view(ui));
                     let w = ui.available_width();
-                    egui::Panel::left("top").resizable(true).default_size(w * 0.46).size_range(120.0..=w * 0.8)
-                        .frame(egui::Frame::NONE).show(ui, |ui| self.top_view(ui, frame));
+                    egui::Panel::left("top")
+                        .resizable(true)
+                        .default_size(w * 0.46)
+                        .size_range(120.0..=w * 0.8)
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| self.top_view(ui, frame));
                     egui::CentralPanel::no_frame().show(ui, |ui| self.view3(ui, frame));
                 }
             }
@@ -1440,7 +1609,9 @@ impl App {
         }
     }
     fn screenshot(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.shot.clone() else { return };
+        let Some(path) = self.shot.clone() else {
+            return;
+        };
         ctx.request_repaint();
         let idle = self.play.as_ref().is_none_or(|p| p.steps.is_empty());
         if (idle && self.doc.is_some() && !self.p2.pending && !self.p3.pending) || self.error.is_some() {

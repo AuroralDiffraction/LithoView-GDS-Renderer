@@ -43,7 +43,9 @@ impl Image {
         for (n, ch) in s.chars().enumerate() {
             // The basic font has no micro sign; "um" is clearer at this size anyway.
             let ch = if ch == 'µ' { 'u' } else { ch };
-            let Some(g) = font8x8::BASIC_FONTS.get(ch) else { continue };
+            let Some(g) = font8x8::BASIC_FONTS.get(ch) else {
+                continue;
+            };
             for (r, bits) in g.iter().enumerate() {
                 for b in 0..8 {
                     if bits >> b & 1 == 1 {
@@ -54,10 +56,30 @@ impl Image {
             }
         }
     }
+    /// Fills a trapezoid. `(x0, x1)` is the edge at `y0`; `(x3, x2)` is the edge at `y1`.
+    pub fn fill_trap(&mut self, y0: f64, x0: f64, x1: f64, y1: f64, x2: f64, x3: f64, c: [u8; 3], a: f32) {
+        let (y_lo, y_hi) = (y0.min(y1), y0.max(y1));
+        if y_hi <= y_lo || a <= 0.0 {
+            return;
+        }
+        let rows0 = y_lo.max(0.0) as usize;
+        let rows1 = (y_hi.ceil() as usize).min(self.h);
+        for j in rows0..rows1 {
+            let ycov = ((j as f64 + 1.0).min(y_hi) - (j as f64).max(y_lo)) as f32;
+            if ycov <= 0.0 {
+                continue;
+            }
+            let mid = ((j as f64 + 0.5).clamp(y_lo, y_hi) - y0) / (y1 - y0);
+            let (left, right) = (x0 + (x3 - x0) * mid, x1 + (x2 - x1) * mid);
+            let (l, r) = (left.min(right), left.max(right));
+            self.fill(l, j as f64, (r - l).max(0.0), 1.0, c, a * ycov);
+        }
+    }
     pub fn draw(&mut self, prims: &[Prim]) {
         for p in prims {
             match p {
                 Prim::Rect { x, y, w, h, fill, alpha, .. } => self.fill(*x, *y, *w, *h, *fill, *alpha),
+                Prim::Trap { x0, x1, y0, x2, x3, y1, fill, alpha, .. } => self.fill_trap(*y0, *x0, *x1, *y1, *x2, *x3, *fill, *alpha),
                 Prim::Text { x, y, s, color, size } => {
                     let k = (size / 8.0).round().max(1.0);
                     self.text(*x, *y - 8.0 * k, s, *color, k as usize)
@@ -106,9 +128,35 @@ pub fn ink(bg: [u8; 3]) -> [u8; 3] {
 
 #[derive(Clone, Debug)]
 pub enum Prim {
-    Rect { x: f64, y: f64, w: f64, h: f64, fill: [u8; 3], alpha: f32, title: String },
+    Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        fill: [u8; 3],
+        alpha: f32,
+        title: String,
+    },
+    /// Trapezoid. `(x0, x1, y0)` is one edge and `(x3, x2, y1)` the other.
+    Trap {
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        x2: f64,
+        x3: f64,
+        y1: f64,
+        fill: [u8; 3],
+        alpha: f32,
+        title: String,
+    },
     /// `y` is the baseline.
-    Text { x: f64, y: f64, s: String, color: [u8; 3], size: f64 },
+    Text {
+        x: f64,
+        y: f64,
+        s: String,
+        color: [u8; 3],
+        size: f64,
+    },
 }
 
 pub fn svg(w: usize, h: usize, bg: [u8; 3], prims: &[Prim]) -> String {
@@ -130,6 +178,17 @@ pub fn svg(w: usize, h: usize, bg: [u8; 3], prims: &[Prim]) -> String {
                     o.push_str("/>\n");
                 } else {
                     let _ = writeln!(o, "><title>{}</title></rect>", esc(title));
+                }
+            }
+            Prim::Trap { x0, x1, y0, x2, x3, y1, fill, alpha, title } => {
+                let _ = write!(o, "<polygon points=\"{x0:.3},{y0:.3} {x1:.3},{y0:.3} {x2:.3},{y1:.3} {x3:.3},{y1:.3}\" fill=\"{}\"", hex(fill));
+                if *alpha < 1.0 {
+                    let _ = write!(o, " fill-opacity=\"{alpha:.3}\"");
+                }
+                if title.is_empty() {
+                    o.push_str("/>\n");
+                } else {
+                    let _ = writeln!(o, "><title>{}</title></polygon>", esc(title));
                 }
             }
             Prim::Text { x, y, s, color, size } => {
