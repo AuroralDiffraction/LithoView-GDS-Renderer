@@ -4,7 +4,8 @@
 //! the speed of the pointer, never passes through the surface it zooms towards, and never
 //! gets below the wafer.
 
-use crate::geom::{Rect, Xf};
+use crate::geom::{signed_area2, Pt, Rect, Xf};
+use crate::mesh::{collapse_limit, corner_insets, offset_ring};
 use crate::scene::Scene;
 use crate::section::Section;
 use crate::tech::Solid;
@@ -77,6 +78,142 @@ impl Ray<'_> {
     fn between(&self, z0: f64, z1: f64) -> (f64, f64) {
         ((z1 - self.o.z) / self.d.z, (z0 - self.o.z) / self.d.z)
     }
+    fn consider(&mut self, t: f64, reach: f64) {
+        if t > self.from + 1e-9 && t < self.best && t >= reach {
+            self.best = t;
+        }
+    }
+    /// Vertical prism: the drawn polygon from `a` (top) to `b` (bottom) along the ray.
+    fn hit_prism(&mut self, ring: &[Pt], xf: &Xf, a: f64, b: f64, reach: f64) {
+        let (mut inside, mut wall) = (false, f64::INFINITY);
+        let at = |q: &[i32; 2]| {
+            let (x, y) = xf.apply(q[0] as f64, q[1] as f64);
+            let (x, y) = (x * self.k - self.o.x, y * self.k - self.o.y);
+            let l = self.d.x * self.d.x + self.d.y * self.d.y;
+            ((x * self.d.x + y * self.d.y) / l.max(1e-18), y * self.d.x - x * self.d.y)
+        };
+        let mut p0 = at(&ring[ring.len() - 1]);
+        for q in ring {
+            let p1 = at(q);
+            if (p0.1 > 0.0) != (p1.1 > 0.0) {
+                let t = p0.0 + (p1.0 - p0.0) * p0.1 / (p0.1 - p1.1);
+                if t < a {
+                    inside = !inside;
+                } else {
+                    wall = wall.min(t);
+                }
+            }
+            p0 = p1;
+        }
+        // A body around the starting point does not count, or zooming would get stuck.
+        let t = if inside && a > self.from + 1e-9 {
+            a
+        } else if inside {
+            f64::INFINITY
+        } else {
+            wall
+        };
+        if t < b {
+            self.consider(t, reach);
+        }
+    }
+    /// Sloped body: inset top face, sloped walls, and a vertical foot when the etch is partial.
+    fn hit_taper(&mut self, ring: &[Pt], xf: &Xf, s: &Solid, reach: f64) {
+        let mut ring = ring.to_vec();
+        if signed_area2(&ring) < 0.0 {
+            ring.reverse();
+        }
+        let insets = corner_insets(&ring);
+        let limit = collapse_limit(&ring, &insets) as f64;
+        let run = s.run_dbu(self.k);
+        let run = if run > 0.0 { run.min(limit) } else { run };
+        let top = offset_ring(&ring, &insets, run);
+        let k = self.k;
+        let knee_z = s.slope_from;
+        let n = ring.len();
+        let mut tris = Vec::new();
+        for i in 0..n {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            let (ta, tb) = (top[i], top[(i + 1) % n]);
+            let w = |x: f64, y: f64, z: f64| {
+                let (x, y) = xf.apply(x, y);
+                DVec3::new(x * k, y * k, z)
+            };
+            let ka = w(a[0] as f64, a[1] as f64, knee_z);
+            let kb = w(b[0] as f64, b[1] as f64, knee_z);
+            let ua = w(ta[0], ta[1], s.z1);
+            let ub = w(tb[0], tb[1], s.z1);
+            tris.push((ka, kb, ub));
+            tris.push((ka, ub, ua));
+        }
+        for (p, q, r) in tris {
+            if let Some(t) = hit_tri(self.o, self.d, p, q, r) {
+                self.consider(t, reach);
+            }
+        }
+        let t_top = (s.z1 - self.o.z) / self.d.z;
+        if t_top.is_finite() {
+            let p = self.o + self.d * t_top;
+            let poly: Vec<[f64; 2]> = top
+                .iter()
+                .map(|q| {
+                    let (x, y) = xf.apply(q[0], q[1]);
+                    [x * self.k, y * self.k]
+                })
+                .collect();
+            if inside_poly(&poly, p.x, p.y) {
+                self.consider(t_top, reach);
+            }
+        }
+        if !s.foot_degenerate() {
+            let (a, b) = self.between(s.z0, s.slope_from);
+            let (a, b) = (a.max(self.from), b.min(self.best));
+            if a < b {
+                self.hit_prism(&ring, xf, a, b, reach);
+            }
+        }
+    }
+}
+
+fn inside_poly(poly: &[[f64; 2]], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn hit_tri(o: DVec3, d: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<f64> {
+    let ab = b - a;
+    let ac = c - a;
+    let p = d.cross(ac);
+    let det = ab.dot(p);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let tvec = o - a;
+    let u = tvec.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = tvec.cross(ab);
+    let v = d.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = ac.dot(q) * inv;
+    (t > 1e-9).then_some(t)
 }
 
 struct Corridor {
@@ -112,36 +249,15 @@ impl Sink for Ray<'_> {
             if a >= b || clip(self.o, self.d, &xf.rect(&part.cov.bbox).scale(self.k), a, b).is_none() {
                 continue;
             }
-            for p in part.start..part.end {
-                let ring = sc.poly(c, p as usize);
+            for pi in part.start..part.end {
+                let ring = sc.poly(c, pi as usize);
                 if clip(self.o, self.d, &xf.rect(&Rect::of_points(ring)).scale(self.k), a, b).is_none() {
                     continue;
                 }
-                // Parity of crossings before `a` tells whether the ray enters through the top.
-                let (mut inside, mut wall) = (false, f64::INFINITY);
-                let at = |q: &[i32; 2]| {
-                    let (x, y) = xf.apply(q[0] as f64, q[1] as f64);
-                    let (x, y) = (x * self.k - self.o.x, y * self.k - self.o.y);
-                    let l = self.d.x * self.d.x + self.d.y * self.d.y;
-                    ((x * self.d.x + y * self.d.y) / l.max(1e-18), y * self.d.x - x * self.d.y)
-                };
-                let mut p0 = at(&ring[ring.len() - 1]);
-                for q in ring {
-                    let p1 = at(q);
-                    if (p0.1 > 0.0) != (p1.1 > 0.0) {
-                        let t = p0.0 + (p1.0 - p0.0) * p0.1 / (p0.1 - p1.1);
-                        if t < a {
-                            inside = !inside;
-                        } else {
-                            wall = wall.min(t);
-                        }
-                    }
-                    p0 = p1;
-                }
-                // A body around the starting point does not count, or zooming would get stuck.
-                let t = if inside && a > self.from + 1e-9 { a } else if inside { f64::INFINITY } else { wall };
-                if t < b && t >= reach {
-                    self.best = self.best.min(t);
+                if s.run_um().abs() > 1e-9 {
+                    self.hit_taper(ring, xf, s, reach);
+                } else {
+                    self.hit_prism(ring, xf, a, b, reach);
                 }
             }
         }
@@ -187,7 +303,7 @@ pub fn pick(sc: &Scene, cam: &Camera, dir: DVec3, mask: u64, height_px: f64, cut
             let p = o + d * from;
             let t = (p.x - s.from[0]) * u.x + (p.y - s.from[1]) * u.y;
             let silicon = p.z < if look.trench { 0.0 } else { -sc.tech.sti() } && sc.extent().scale(k).inflate(1e-6).touches(&Rect { x0: p.x, y0: p.y, x1: p.x, y1: p.y });
-            let body = s.slabs.iter().any(|b| t >= b.t0 && t <= b.t1 && p.z >= b.z0 && p.z <= b.z1);
+            let body = s.slabs.iter().any(|b| b.contains(t, p.z));
             if (silicon && p.z > range.0) || body {
                 return Some(eye + dir * from);
             }
@@ -198,7 +314,17 @@ pub fn pick(sc: &Scene, cam: &Camera, dir: DVec3, mask: u64, height_px: f64, cut
         return None;
     }
     let focal = height_px * 0.5 / (cam.fov_y.to_radians() * 0.5).tan();
-    let mut ray = Ray { sc, o, d, from, best: to, look, floor, mask, k };
+    let mut ray = Ray {
+        sc,
+        o,
+        d,
+        from,
+        best: to,
+        look,
+        floor,
+        mask,
+        k,
+    };
     walk(sc, &Corridor { o, d, from, to, dbu: k, focal }, mask, 1.0, &mut ray);
     // Horizontal surfaces across the whole layout: isolation, or silicon without wells.
     let plane = |z: f64| {
@@ -314,35 +440,41 @@ mod tests {
     #[test]
     fn camera_stays_above_the_wafer() {
         for look in [Look::default(), Look { fade: true, trench: true }] {
-        let (s, mut cam) = setup();
-        let sc = &s.scene;
-        let m = Mover { sc, mask: sc.visible_mask(false), size: (900.0, 600.0), cut: None, look };
-        let mut seed = 5u64;
-        let mut rnd = |a: f64, b: f64| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            a + (b - a) * (seed >> 33) as f64 / 2f64.powi(31)
-        };
-        let e = sc.extent().scale(1e-3);
-        for _ in 0..4000 {
-            let at = (rnd(-440.0, 440.0), rnd(-290.0, 290.0));
-            match rnd(0.0, 3.0) as i32 {
-                0 => {
-                    m.settle(&mut cam);
-                    m.orbit(&mut cam, rnd(-200.0, 200.0), rnd(-200.0, 200.0));
+            let (s, mut cam) = setup();
+            let sc = &s.scene;
+            let m = Mover {
+                sc,
+                mask: sc.visible_mask(false),
+                size: (900.0, 600.0),
+                cut: None,
+                look,
+            };
+            let mut seed = 5u64;
+            let mut rnd = |a: f64, b: f64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                a + (b - a) * (seed >> 33) as f64 / 2f64.powi(31)
+            };
+            let e = sc.extent().scale(1e-3);
+            for _ in 0..4000 {
+                let at = (rnd(-440.0, 440.0), rnd(-290.0, 290.0));
+                match rnd(0.0, 3.0) as i32 {
+                    0 => {
+                        m.settle(&mut cam);
+                        m.orbit(&mut cam, rnd(-200.0, 200.0), rnd(-200.0, 200.0));
+                    }
+                    1 => {
+                        let p = m.anchor(&cam, at);
+                        let before = cam.eye();
+                        m.pan(&mut cam, p, rnd(-40.0, 40.0), rnd(-40.0, 40.0));
+                        let depth = (p - before).length();
+                        assert!((cam.eye() - before).length() < depth * 0.6 + e.w(), "jump");
+                    }
+                    _ => m.zoom(&mut cam, at, rnd(-1.0, 1.0).exp()),
                 }
-                1 => {
-                    let p = m.anchor(&cam, at);
-                    let before = cam.eye();
-                    m.pan(&mut cam, p, rnd(-40.0, 40.0), rnd(-40.0, 40.0));
-                    let depth = (p - before).length();
-                    assert!((cam.eye() - before).length() < depth * 0.6 + e.w(), "jump");
-                }
-                _ => m.zoom(&mut cam, at, rnd(-1.0, 1.0).exp()),
+                assert!(cam.elevation >= MIN_ELEVATION);
+                assert!(cam.eye().z > if look.trench { 0.0 } else { -sc.tech.sti() }, "{:?}", cam.eye());
+                assert!(cam.target.x >= e.x0 && cam.target.x <= e.x1 && cam.target.y >= e.y0 && cam.target.y <= e.y1);
             }
-            assert!(cam.elevation >= MIN_ELEVATION);
-            assert!(cam.eye().z > if look.trench { 0.0 } else { -sc.tech.sti() }, "{:?}", cam.eye());
-            assert!(cam.target.x >= e.x0 && cam.target.x <= e.x1 && cam.target.y >= e.y0 && cam.target.y <= e.y1);
-        }
         }
     }
 
@@ -352,7 +484,13 @@ mod tests {
         let (s, start) = setup();
         let sc = &s.scene;
         let lowest = |look| {
-            let m = Mover { sc, mask: sc.visible_mask(false), size: (900.0, 600.0), cut: None, look };
+            let m = Mover {
+                sc,
+                mask: sc.visible_mask(false),
+                size: (900.0, 600.0),
+                cut: None,
+                look,
+            };
             let mut cam = start;
             (0..200).for_each(|_| m.zoom(&mut cam, (0.0, 0.0), 0.9));
             cam.eye().z
@@ -366,7 +504,13 @@ mod tests {
     fn pan_and_zoom_follow_the_cursor() {
         let (s, mut cam) = setup();
         let sc = &s.scene;
-        let m = Mover { sc, mask: sc.visible_mask(false), size: (900.0, 600.0), cut: None, look: Look::default() };
+        let m = Mover {
+            sc,
+            mask: sc.visible_mask(false),
+            size: (900.0, 600.0),
+            cut: None,
+            look: Look::default(),
+        };
         // Screen position of a world point.
         let project = |c: &Camera, p: DVec3| {
             let (r, u, f) = c.basis();

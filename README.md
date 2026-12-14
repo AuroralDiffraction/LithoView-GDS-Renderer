@@ -150,7 +150,7 @@ Measured on an i7-14700KF and RTX 4070 Ti SUPER. Top and 3D are software renders
 ## Limits
 
 - GDSII only (`.gds`, `.gds.gz`). Convert OASIS with KLayout first.
-- Shapes are the drawn mask shapes, extruded with vertical walls and flat layers. Spacers, LDD, silicide, lens effects and topography are not modelled.
+- Shapes are the drawn mask shapes, extruded with flat tops. A layer may set a sidewall angle in degrees from vertical (0 is vertical; a positive angle insets the top, and the drawn polygon is the bottom face) and an etch depth for a partial etch, which leaves a vertical foot under the sloped step. Spacers, LDD, silicide, lens effects and other topography are not modelled.
 - In 3D, a contact or via is matched to poly or a MiM plate only within its own cell. Otherwise it runs down to the default surface, through the poly. Sections resolve this across cells.
 - A layer map carries no thicknesses, so heights of other processes are typical values until you set them.
 - Bipolar, high-voltage and other special devices are shown with the MOS rules above.

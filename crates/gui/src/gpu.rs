@@ -11,8 +11,8 @@ use glam::{DVec3, Mat4, Vec3, Vec4};
 use litho_core::cpu2d::fill_alpha;
 use litho_core::geom::{Rect, Xf};
 use litho_core::mesh::{chunk_mesh, Mesh};
-use litho_core::scene::Scene;
 use litho_core::pick::{Look, FADED};
+use litho_core::scene::Scene;
 use litho_core::section::{Section, SILICON, STI};
 use litho_core::tech::{Kind, Part};
 use litho_core::walk::{walk, Camera, Sink, View, View2, View3};
@@ -23,7 +23,11 @@ const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// With a stencil, each translucent layer colours a pixel once even where abutting cells draw
 /// the same shape twice. Few devices lack it; they only lose that refinement.
 fn depth_format(d: &wgpu::Device) -> wgpu::TextureFormat {
-    if d.features().contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) { wgpu::TextureFormat::Depth32FloatStencil8 } else { wgpu::TextureFormat::Depth32Float }
+    if d.features().contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+        wgpu::TextureFormat::Depth32FloatStencil8
+    } else {
+        wgpu::TextureFormat::Depth32Float
+    }
 }
 const SAMPLES: u32 = 4;
 const PAGE_VERTS: u64 = 3 << 20;
@@ -42,6 +46,9 @@ struct GpuVertex {
     xy: [f32; 2],
     tag: [u8; 4],
     n: [i8; 4],
+    inset: [f32; 2],
+    limit: f32,
+    _pad: f32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -70,7 +77,7 @@ struct Globals {
     clip: [f32; 4],
     forward: [f32; 4],
     eye: [f32; 4],
-    solids: [[[f32; 4]; 2]; 64],
+    solids: [[[f32; 4]; 3]; 64],
 }
 
 struct Page {
@@ -84,7 +91,7 @@ struct ChunkMesh {
     page: usize,
     base_vertex: i32,
     first_index: u32,
-    parts: Vec<(u16, Range<u32>, Range<u32>)>,
+    parts: Vec<(u16, Range<u32>, u32, Range<u32>)>,
 }
 
 /// Growable buffer that is rewritten every frame.
@@ -220,12 +227,42 @@ impl Gpu {
             immediate_size: 0,
         });
         use wgpu::VertexStepMode::{Instance, Vertex};
-        let va = wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint8x4, 2 => Snorm8x2];
+        let va = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint8x4,
+                offset: 8,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Snorm8x2,
+                offset: 12,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 16,
+                shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 24,
+                shader_location: 6,
+            },
+        ];
         let ia = wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x2];
         let ba = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x2];
         let pa = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Float32x3];
         let vb = |stride: usize, step_mode, attributes| {
-            Some(wgpu::VertexBufferLayout { array_stride: stride as u64, step_mode, attributes })
+            Some(wgpu::VertexBufferLayout {
+                array_stride: stride as u64,
+                step_mode,
+                attributes,
+            })
         };
         let mesh = [vb(size_of::<GpuVertex>(), Vertex, &va[..]), vb(size_of::<Inst>(), Instance, &ia[..])];
         let boxes = [vb(size_of::<BoxInst>(), Instance, &ba[..])];
@@ -246,23 +283,32 @@ impl Gpu {
                     depth_write_enabled: Some(write),
                     depth_compare: Some(cmp),
                     stencil: if cmp == wgpu::CompareFunction::Equal && depth_format(d).has_stencil_aspect() {
-                        let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::NotEqual, pass_op: wgpu::StencilOperation::Replace, ..Default::default() };
-                        wgpu::StencilState { front: face, back: face, read_mask: 255, write_mask: 255 }
+                        let face = wgpu::StencilFaceState {
+                            compare: wgpu::CompareFunction::NotEqual,
+                            pass_op: wgpu::StencilOperation::Replace,
+                            ..Default::default()
+                        };
+                        wgpu::StencilState {
+                            front: face,
+                            back: face,
+                            read_mask: 255,
+                            write_mask: 255,
+                        }
                     } else {
                         Default::default()
                     },
                     bias: Default::default(),
                 }),
-                multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: a2c },
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    mask: !0,
+                    alpha_to_coverage_enabled: a2c,
+                },
                 fragment: Some(wgpu::FragmentState {
                     module: &sh,
                     entry_point: Some(fs),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR,
-                        blend,
-                        write_mask: color,
-                    })],
+                    targets: &[Some(wgpu::ColorTargetState { format: COLOR, blend, write_mask: color })],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -285,7 +331,13 @@ impl Gpu {
             face: make("plain", "lit", &plain, true, GreaterEqual, None, false, all),
             glass: make("plain", "lit", &plain, false, Greater, alpha, false, all),
         };
-        Gpu { pipes, layout, pages: vec![], first: vec![], meshes: vec![] }
+        Gpu {
+            pipes,
+            layout,
+            pages: vec![],
+            first: vec![],
+            meshes: vec![],
+        }
     }
 
     pub fn pane(&self, rs: &egui_wgpu::RenderState) -> Pane {
@@ -299,7 +351,10 @@ impl Gpu {
         let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
         });
         Pane {
             target: None,
@@ -365,8 +420,11 @@ impl Gpu {
             .iter()
             .map(|v| GpuVertex {
                 xy: [v.x, v.y],
-                tag: [0, v.top as u8, 0, 0],
+                tag: [0, v.role, v.slope_wall, 0],
                 n: [(v.nx * 127.0) as i8, (v.ny * 127.0) as i8, 0, 0],
+                inset: [v.ix, v.iy],
+                limit: if v.role == litho_core::mesh::ROLE_TOP { v.limit } else { 0.0 },
+                _pad: 0.0,
             })
             .collect();
         for part in &m.parts {
@@ -380,7 +438,7 @@ impl Gpu {
             page,
             base_vertex: p.nv as i32,
             first_index: p.ni as u32,
-            parts: m.parts.iter().map(|p| (p.solid, p.caps.clone(), p.all.clone())).collect(),
+            parts: m.parts.iter().map(|p| (p.solid, p.caps.clone(), p.foot, p.all.clone())).collect(),
         };
         p.nv += nv;
         p.ni += ni;
@@ -404,7 +462,12 @@ impl Gpu {
         for (&(c, i), m) in want.iter().zip(&made) {
             let slot = self.first[c] + i;
             // A chunk too large for the GPU stays empty instead of being retried forever.
-            let empty = ChunkMesh { page: 0, base_vertex: 0, first_index: 0, parts: vec![] };
+            let empty = ChunkMesh {
+                page: 0,
+                base_vertex: 0,
+                first_index: 0,
+                parts: vec![],
+            };
             self.meshes[slot] = Some(self.upload(rs, m).unwrap_or(empty));
         }
         take < want.len()
@@ -463,11 +526,22 @@ impl Gpu {
                 glass |= 1 << i;
             }
         }
-        let key = format!("{cam:?} {size:?} {mask:x} {} {:p} {} {:?} {} {:?}", sc.top, sc.lib, f.substrate, f.cut.map(|c| (c.0, c.1.slabs.len(), c.1.slabs.as_ptr())), f.trench, f.look);
+        let key = format!(
+            "{cam:?} {size:?} {mask:x} {} {:p} {} {:?} {} {:?}",
+            sc.top,
+            sc.lib,
+            f.substrate,
+            f.cut.map(|c| (c.0, c.1.slabs.len(), c.1.slabs.as_ptr())),
+            f.trench,
+            f.look
+        );
         if let Some(id) = p.reuse(&g, key) {
             return id;
         }
-        let view = Cut3 { v: View3::new(cam, size.0 as f64, size.1 as f64, sc.z_range(mask), k), plane };
+        let view = Cut3 {
+            v: View3::new(cam, size.0 as f64, size.1 as f64, sc.z_range(mask), k),
+            plane,
+        };
         let plain = self.plain_geometry(sc, f, mask, base);
         self.frame(rs, p, sc, &view, mask, size, bg, origin, g, 3.0, Some((plain, glass)))
     }
@@ -478,7 +552,11 @@ impl Gpu {
         let mut v = Vec::new();
         let mut quad = |p: [DVec3; 4], c: [u8; 3], a: u8, n: DVec3| {
             for i in [0, 1, 2, 0, 2, 3] {
-                v.push(Plain { pos: (p[i] - base).as_vec3().to_array(), color: [c[0], c[1], c[2], a], n: n.as_vec3().to_array() });
+                v.push(Plain {
+                    pos: (p[i] - base).as_vec3().to_array(),
+                    color: [c[0], c[1], c[2], a],
+                    n: n.as_vec3().to_array(),
+                });
             }
         };
         let e = sc.extent().scale(sc.dbu());
@@ -518,7 +596,7 @@ impl Gpu {
                 let c = sc.tech.rgb(sc.solids[b.solid].layer);
                 // Well pieces overlap a little, or hairlines of background show between them.
                 let z0 = if matches!(sc.solids[b.solid].part, Part::Body) { b.z0 } else { b.z0 - 0.01 };
-                quad([at(b.t0, z0 * zs), at(b.t1, z0 * zs), at(b.t1, b.z1 * zs), at(b.t0, b.z1 * zs)], c, 255, n);
+                quad([at(b.t0, z0 * zs), at(b.t1, z0 * zs), at(b.t1_top, b.z1 * zs), at(b.t0_top, b.z1 * zs)], c, 255, n);
             }
         }
         let opaque = v.len() as u32;
@@ -526,7 +604,11 @@ impl Gpu {
         let mut quad = |p: [DVec3; 4], c: [u8; 3], low: u8, high: u8, n: DVec3| {
             for i in [0, 1, 2, 0, 2, 3] {
                 let a = if i < 2 { low } else { high };
-                v.push(Plain { pos: (p[i] - base).as_vec3().to_array(), color: [c[0], c[1], c[2], a], n: n.as_vec3().to_array() });
+                v.push(Plain {
+                    pos: (p[i] - base).as_vec3().to_array(),
+                    color: [c[0], c[1], c[2], a],
+                    n: n.as_vec3().to_array(),
+                });
             }
         };
         let (a, b, c, d) = (e.x0, e.x1, e.y0, e.y1);
@@ -568,8 +650,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn frame(&mut self, rs: &egui_wgpu::RenderState, p: &mut Pane, sc: &Scene, view: &impl View, mask: u64, size: (u32, u32), bg: [u8; 3],
-        origin: (f64, f64), g: Globals, min_px: f64, plain: Option<(Plains, u64)>) -> egui::TextureId {
+    fn frame(&mut self, rs: &egui_wgpu::RenderState, p: &mut Pane, sc: &Scene, view: &impl View, mask: u64, size: (u32, u32), bg: [u8; 3], origin: (f64, f64), g: Globals, min_px: f64, plain: Option<(Plains, u64)>) -> egui::TextureId {
         let flat = plain.is_none();
         let mut col = Collect {
             sc,
@@ -630,8 +711,14 @@ impl Gpu {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: depth_format(d).has_stencil_aspect().then_some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: depth_format(d).has_stencil_aspect().then_some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -657,8 +744,12 @@ impl Gpu {
                     }
                     let mut page = usize::MAX;
                     for (b, r) in buckets.iter().zip(&ranges) {
-                        let Some(m) = &self.meshes[b.slot] else { continue };
-                        let Some((_, caps, _)) = m.parts.iter().find(|x| x.0 == s) else { continue };
+                        let Some(m) = &self.meshes[b.slot] else {
+                            continue;
+                        };
+                        let Some((_, caps, _, _)) = m.parts.iter().find(|x| x.0 == s) else {
+                            continue;
+                        };
                         if b.coarse && sc.cuts >> s & 1 == 1 {
                             continue;
                         }
@@ -680,7 +771,9 @@ impl Gpu {
                     pass.set_vertex_buffer(1, p.inst.buf.slice(..));
                     let mut page = usize::MAX;
                     for (b, r) in buckets.iter().zip(&ranges) {
-                        let Some(m) = &self.meshes[b.slot] else { continue };
+                        let Some(m) = &self.meshes[b.slot] else {
+                            continue;
+                        };
                         // Neighbouring visible parts share one draw call.
                         let mut run: Option<Range<u32>> = None;
                         let mut flush = |run: &mut Option<Range<u32>>| {
@@ -693,14 +786,20 @@ impl Gpu {
                                 pass.draw_indexed(m.first_index + x.start..m.first_index + x.end, m.base_vertex, r.clone());
                             }
                         };
-                        for (s, _, all) in &m.parts {
+                        for (s, _, foot, all) in &m.parts {
                             if mask >> s & 1 == 0 || (b.coarse && sc.cuts >> s & 1 == 1) {
                                 flush(&mut run);
                                 continue;
                             }
+                            let end = if sc.solids[*s as usize].foot_degenerate() { *foot } else { all.end };
+                            let span = all.start..end;
                             match &mut run {
-                                Some(x) => x.end = all.end,
-                                None => run = Some(all.clone()),
+                                Some(x) if x.end == span.start => x.end = span.end,
+                                Some(_) => {
+                                    flush(&mut run);
+                                    run = Some(span);
+                                }
+                                None => run = Some(span),
                             }
                         }
                         flush(&mut run);
@@ -724,8 +823,12 @@ impl Gpu {
                     // Silicon and section share one plane. Painting them in order without
                     // comparing their depths is what keeps them from flickering.
                     pass.set_vertex_buffer(0, p.plain.buf.slice(..));
-                    for (pipe, r) in [(&self.pipes.back, 0..plain.back), (&self.pipes.face, plain.back..plain.opaque),
-                        (&self.pipes.back_depth, 0..plain.back), (&self.pipes.glass, plain.opaque..total)] {
+                    for (pipe, r) in [
+                        (&self.pipes.back, 0..plain.back),
+                        (&self.pipes.face, plain.back..plain.opaque),
+                        (&self.pipes.back_depth, 0..plain.back),
+                        (&self.pipes.glass, plain.opaque..total),
+                    ] {
                         if !r.is_empty() {
                             pass.set_pipeline(pipe);
                             pass.draw(r, 0..1);
@@ -803,7 +906,11 @@ impl Pane {
             rs.device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: None,
-                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d {
+                        width: size.0,
+                        height: size.1,
+                        depth_or_array_layers: 1,
+                    },
                     mip_level_count: 1,
                     sample_count: samples,
                     dimension: wgpu::TextureDimension::D2,
@@ -823,16 +930,35 @@ impl Pane {
             }
             None => r.register_native_texture(&rs.device, &resolve, wgpu::FilterMode::Nearest),
         };
-        self.target = Some(Target { size, msaa: mk(COLOR, SAMPLES, none), depth: mk(depth_format(&rs.device), SAMPLES, none), resolve, id });
+        self.target = Some(Target {
+            size,
+            msaa: mk(COLOR, SAMPLES, none),
+            depth: mk(depth_format(&rs.device), SAMPLES, none),
+            resolve,
+            id,
+        });
     }
 }
 
 fn globals(sc: &Scene, vp: Mat4, clip: Vec4, fwd: Vec3, zs: f32) -> Globals {
-    let mut g = Globals { view_proj: vp.to_cols_array_2d(), clip: clip.to_array(), forward: fwd.extend(0.0).to_array(), eye: [0.0; 4], solids: [[[0.0; 4]; 2]; 64] };
+    let mut g = Globals {
+        view_proj: vp.to_cols_array_2d(),
+        clip: clip.to_array(),
+        forward: fwd.extend(0.0).to_array(),
+        eye: [0.0; 4],
+        solids: [[[0.0; 4]; 3]; 64],
+    };
+    let dbu = sc.dbu() as f32;
     for (i, s) in sc.solids.iter().enumerate() {
         let l = &sc.tech.layers[s.layer];
         let c = sc.tech.rgb(s.layer).map(|v| v as f32 / 255.0);
-        g.solids[i] = [[c[0], c[1], c[2], sc.tech.alpha(s.layer)], [s.z0 as f32 * zs, s.z1 as f32 * zs, fill_alpha(l.kind) * l.opacity, 0.0]];
+        let run = if dbu > 0.0 { s.run_um() as f32 / dbu } else { 0.0 };
+        let tan = s.sidewall_deg.to_radians().tan() as f32;
+        g.solids[i] = [
+            [c[0], c[1], c[2], sc.tech.alpha(s.layer)],
+            [s.z0 as f32 * zs, s.z1 as f32 * zs, fill_alpha(l.kind) * l.opacity, 0.0],
+            [s.slope_from as f32 * zs, run, tan, 0.0],
+        ];
     }
     g
 }
