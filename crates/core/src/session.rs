@@ -565,6 +565,30 @@ mod tests {
     }
 
     #[test]
+    fn die_shots_render_in_every_format() {
+        use crate::shot::{gif, html, render, Shot, ShotOpts};
+        let s = demo(4, 4);
+        let shot = Shot::build(&s.scene, 256);
+        assert!(shot.w.max(shot.h) >= 250 && shot.w.min(shot.h) >= 8);
+        assert!(!shot.layers.is_empty() && shot.layers[0].metal, "top reflector is a metal");
+        // Every texel's visible shares add up to at most one.
+        for t in shot.vis.chunks(shot.channels) {
+            assert!(t.iter().map(|&v| v as u32).sum::<u32>() <= 255 + shot.layers.len() as u32);
+        }
+        let o = ShotOpts { width: 96, height: 72, aa: 1, ..Default::default() };
+        let img = render(&shot, &o);
+        // The die fills the middle of the frame and is not black; the corners show backdrop.
+        let c = img.px[36 * 96 + 48];
+        assert!(c.iter().map(|&v| v as u32).sum::<u32>() > 60, "die is lit: {c:?}");
+        let back = render(&shot, &ShotOpts { turn: 180.0, ..o.clone() });
+        assert_ne!(img.px, back.px, "the back looks different");
+        let g = gif(&shot, &ShotOpts { width: 48, height: 48, ..o.clone() }, 4, 1.0).unwrap();
+        assert_eq!(&g[..6], b"GIF89a");
+        let page = html(&shot, &s.scene, &o).unwrap();
+        assert!(page.contains("data:image/png;base64,") && !page.contains("{{"));
+    }
+
+    #[test]
     fn die_has_a_back_side() {
         let mut s = demo(4, 4);
         let all = u64::MAX;

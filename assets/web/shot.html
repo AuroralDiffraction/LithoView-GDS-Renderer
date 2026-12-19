@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}} · die shot</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: #dfe3ea; }
+  body { background: radial-gradient(ellipse at 50% 45%, var(--bg-hi, #16171e) 0%, var(--bg, #0c0d12) 55%, #050508 100%); }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas.drag { cursor: grabbing; }
+  #msg { position: absolute; inset: 0; display: grid; place-items: center; color: #8a93a3; }
+  #ui { position: absolute; top: 12px; right: 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
+  #ui .row { display: flex; gap: 6px; align-items: center; }
+  #ui h1 { font-size: 14px; font-weight: 600; margin: 0; text-shadow: 0 1px 2px #000; }
+  button { font: inherit; color: inherit; background: #1b1e26cc; border: 1px solid #343a46; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover { background: #262a35; }
+  button[aria-pressed="true"] { background: #33507a; border-color: #4d73a8; }
+  label { display: flex; gap: 6px; align-items: center; background: #1b1e26cc; border: 1px solid #343a46; border-radius: 6px; padding: 3px 8px; }
+  input[type=range] { width: 110px; }
+  #hint { position: absolute; left: 12px; bottom: 10px; color: #7d8594; text-shadow: 0 1px 2px #000; }
+</style>
+</head>
+<body>
+<div id="msg">Loading die…</div>
+<div id="ui" hidden>
+  <h1 id="title"></h1>
+  <div class="row">
+    <button id="hero" title="Angled view">Angled</button>
+    <button id="front" title="Face on">Front</button>
+    <button id="back" title="The back of the die">Back</button>
+    <button id="spin" aria-pressed="false" title="Turn the die (Space)">Turn</button>
+  </div>
+  <div class="row">
+    <label title="Saturation of the film colours: 1 is physical">Colour <input id="vivid" type="range" min="1" max="3" step="0.05"></label>
+    <button id="save" title="Save the view as a PNG">Save PNG</button>
+  </div>
+</div>
+<div id="hint" hidden>Drag to turn the die · wheel to zoom · double-click to reset</div>
+<script type="application/json" id="meta">{{META}}</script>
+<script type="text/plain" id="src-three">{{THREE}}</script>
+<script type="text/plain" id="src-shot">{{SHOT}}</script>
+<script>
+// Everything is embedded, so modules are loaded from blobs and the page works from disk.
+(function () {
+  const url = id => URL.createObjectURL(new Blob([document.getElementById(id).textContent], { type: 'text/javascript' }));
+  const map = document.createElement('script');
+  map.type = 'importmap';
+  map.textContent = JSON.stringify({ imports: { three: url('src-three') } });
+  document.head.append(map);
+  const main = document.createElement('script');
+  main.type = 'module';
+  main.src = url('src-shot');
+  main.onerror = () => { document.getElementById('msg').textContent = 'This browser could not start the viewer.'; };
+  document.head.append(main);
+})();
+</script>
+</body>
+</html>

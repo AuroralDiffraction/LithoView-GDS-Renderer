@@ -117,7 +117,48 @@ enum Done {
     Message(anyhow::Result<String>),
 }
 
+/// Realistic die shot mode of the 3D pane: material maps and the current pose.
+struct Real {
+    shot: std::sync::Arc<litho_core::shot::Shot>,
+    lut: std::sync::Arc<litho_core::shot::Lut>,
+    /// Object to camera rotation.
+    rot: glam::DMat3,
+    zoom: f64,
+    vivid: f64,
+    turning: bool,
+    tex: Option<egui::TextureHandle>,
+    /// What the texture shows, and whether at full quality.
+    key: String,
+    full: bool,
+}
+
+impl Real {
+    fn new(sc: &litho_core::scene::Scene) -> Real {
+        let shot = litho_core::shot::Shot::build(sc, 2048);
+        let lut = litho_core::shot::Lut::new(&shot);
+        let o = litho_core::shot::ShotOpts::default();
+        Real {
+            shot: shot.into(),
+            lut: lut.into(),
+            rot: litho_core::shot::rotation(&o),
+            zoom: 1.0,
+            vivid: o.vivid,
+            turning: false,
+            tex: None,
+            key: String::new(),
+            full: false,
+        }
+    }
+    fn pose(&mut self, spin: f64, tilt: f64, turn: f64) {
+        let o = litho_core::shot::ShotOpts { spin, tilt, turn, ..Default::default() };
+        self.rot = litho_core::shot::rotation(&o);
+    }
+}
+
 struct Doc {
+    /// Realistic die shot in the 3D pane.
+    realistic: bool,
+    real: Option<Real>,
     /// Colour palette in use, by its short name, and the stack's own colours to go back to.
     palette: &'static str,
     pdk_colors: Vec<String>,
@@ -228,6 +269,8 @@ impl Doc {
         };
         let cam = cpu3d::default_camera(&s.scene, s.scene.visible_mask(false), None, 30.0, 35.0, 1.0, 1.4);
         Doc {
+            realistic: false,
+            real: None,
             palette: "pdk",
             pdk_colors: s.scene.tech.layers.iter().map(|l| l.color.clone()).collect(),
             center: e.center(),
@@ -390,6 +433,53 @@ impl App {
         });
     }
 
+    /// Realistic die shot as a PNG (in the pose shown, if the 3D pane is in that mode), a
+    /// turning GIF or an interactive page.
+    fn export_shot(&mut self, ext: &'static str, ctx: &egui::Context) {
+        use litho_core::shot::{gif, html, render_rot, Lut, Shot, ShotOpts};
+        let Some(d) = &self.doc else { return };
+        let sc = &d.s.scene;
+        let name = format!("{}_die.{ext}", sc.lib.cells[sc.top].name);
+        let Some(path) = rfd::FileDialog::new().set_file_name(name).add_filter(ext, &[ext]).save_file() else {
+            return;
+        };
+        let sc = sc.clone();
+        let pose = d.real.as_ref().map(|r| (r.shot.clone(), r.lut.clone(), r.rot, r.zoom, r.vivid));
+        self.status = format!("Writing {} ...", path.display());
+        self.run(ctx, move || {
+            let go = || -> anyhow::Result<String> {
+                let (shot, lut) = match &pose {
+                    Some((s, l, ..)) => (s.clone(), l.clone()),
+                    None => {
+                        let s = Shot::build(&sc, 2048);
+                        let l = Lut::new(&s);
+                        (s.into(), l.into())
+                    }
+                };
+                let mut o = ShotOpts { aa: 3, ..Default::default() };
+                if let Some((.., zoom, vivid)) = pose {
+                    (o.zoom, o.vivid) = (zoom, vivid);
+                }
+                let bytes = match ext {
+                    "png" => {
+                        o.width = 2400;
+                        o.height = 1800;
+                        let rot = pose.as_ref().map_or_else(|| litho_core::shot::rotation(&o), |p| p.2);
+                        render_rot(&shot, &lut, &o, rot).png()?
+                    }
+                    "gif" => {
+                        (o.width, o.height, o.aa, o.spin, o.tilt) = (560, 560, 2, 0.0, -12.0);
+                        gif(&shot, &o, 48, 4.0)?
+                    }
+                    _ => html(&shot, &sc, &o)?.into_bytes(),
+                };
+                std::fs::write(&path, bytes)?;
+                Ok(format!("Wrote {}", path.display()))
+            };
+            Done::Message(go())
+        });
+    }
+
     fn export_image(&mut self, what: Layout, ctx: &egui::Context) {
         let Some(d) = &self.doc else { return };
         let name = match what {
@@ -480,6 +570,13 @@ impl App {
                         if ui.button(t).clicked() {
                             ui.close();
                             self.export(e, &ctx);
+                        }
+                    }
+                    ui.separator();
+                    for (t, e) in [("Die shot image…", "png"), ("Die shot turning GIF…", "gif"), ("Die shot interactive HTML…", "html")] {
+                        if ui.button(t).clicked() {
+                            ui.close();
+                            self.export_shot(e, &ctx);
                         }
                     }
                     ui.separator();
@@ -1242,6 +1339,12 @@ impl App {
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return;
         }
+        if d.realistic {
+            // The GPU pane is not drawn, so it has nothing pending.
+            self.p3.pending = false;
+            real_view(d, ui, rect, &resp);
+            return;
+        }
         let dbu = d.s.scene.dbu();
         if !d.fitted3 {
             let c = d.cam;
@@ -1386,8 +1489,11 @@ impl App {
             );
         }
         // Exploded view, top left next to the pane title.
-        let r = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(200.0, 24.0));
+        let r = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(300.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            if ui.button("Realistic").on_hover_text("Die shot: the whole chip with thin-film colours and diffraction, as under a camera").clicked() {
+                d.realistic = true;
+            }
             ui.spacing_mut().slider_width = 90.0;
             let explode = egui::Slider::new(&mut d.s.scene.explode, 0.0..=1.5).text("Explode").custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v:.2}") });
             if ui.add(explode).on_hover_text("Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.").changed() {
@@ -1409,6 +1515,86 @@ impl App {
             }
         });
     }
+}
+
+/// The 3D pane as a realistic die shot. Drag turns the die about the screen axes, the
+/// wheel zooms; the image is rendered on the CPU, coarsely while it moves.
+fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
+    use litho_core::shot::{render_rot, ShotOpts};
+    if d.real.is_none() {
+        d.real = Some(Real::new(&d.s.scene));
+    }
+    let r = d.real.as_mut().unwrap();
+    let mut moving = false;
+    if resp.dragged() {
+        let v = resp.drag_delta();
+        let k = 0.45f64.to_radians();
+        r.rot = glam::DMat3::from_rotation_x(v.y as f64 * k) * glam::DMat3::from_rotation_y(v.x as f64 * k) * r.rot;
+        moving = true;
+    }
+    if resp.hovered() {
+        let s = ui.input(|i| i.smooth_scroll_delta.y);
+        if s != 0.0 {
+            r.zoom = (r.zoom * (s as f64 * 0.003).exp()).clamp(0.3, 20.0);
+            moving = true;
+        }
+    }
+    if resp.double_clicked() {
+        let o = ShotOpts::default();
+        r.pose(o.spin, o.tilt, o.turn);
+        r.zoom = 1.0;
+    }
+    if r.turning {
+        let dt = ui.input(|i| i.stable_dt.min(0.05)) as f64;
+        r.rot = glam::DMat3::from_rotation_y(dt * 0.9) * r.rot;
+        moving = true;
+        ui.ctx().request_repaint();
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let (w, h) = ((rect.width() * ppp) as usize, (rect.height() * ppp) as usize);
+    // Coarse while moving; full size with smoothing once still.
+    let full = !moving && !resp.dragged();
+    let scale = if full { 1 } else { 2 };
+    let key = format!("{:?} {} {} {} {} {}", r.rot.to_cols_array(), r.zoom, r.vivid, w, h, scale);
+    if key != r.key || (full && !r.full) || r.tex.is_none() {
+        let o = ShotOpts { width: (w / scale).max(16), height: (h / scale).max(16), aa: if full { 2 } else { 1 }, zoom: r.zoom, vivid: r.vivid, ..Default::default() };
+        let img = render_rot(&r.shot, &r.lut, &o, r.rot);
+        let ci = egui::ColorImage::from_rgb([img.w, img.h], img.px.as_flattened());
+        match &mut r.tex {
+            Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+            None => r.tex = Some(ui.ctx().load_texture("die-shot", ci, egui::TextureOptions::LINEAR)),
+        }
+        r.key = key;
+        r.full = full;
+        if !full {
+            ui.ctx().request_repaint();
+        }
+    }
+    let paint = ui.painter_at(rect);
+    if let Some(t) = &r.tex {
+        paint.image(t.id(), rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    }
+    tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "3D");
+    if resp.hovered() {
+        tag(&paint, rect.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, "Drag to turn the die, wheel to zoom, double-click to reset");
+    }
+    let bar = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(rect.width() - 40.0, 24.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+        if ui.button("Model").on_hover_text("Back to the layer model").clicked() {
+            d.realistic = false;
+            return;
+        }
+        let r = d.real.as_mut().unwrap();
+        for (t, spin, tilt, turn) in [("Angled", -25.0, -58.0, 0.0), ("Front", 0.0, 0.0, 0.0), ("Back", 0.0, 0.0, 180.0)] {
+            if ui.small_button(t).clicked() {
+                r.pose(spin, tilt, turn);
+                r.turning = false;
+            }
+        }
+        ui.toggle_value(&mut r.turning, "Turn").on_hover_text("Turn the die about the vertical");
+        ui.spacing_mut().slider_width = 80.0;
+        ui.add(egui::Slider::new(&mut r.vivid, 1.0..=3.0).text("Colour")).on_hover_text("Saturation of the film colours: 1 is physical");
+    });
 }
 
 /// Opacity of one layer.

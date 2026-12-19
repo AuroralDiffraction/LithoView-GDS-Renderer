@@ -74,6 +74,26 @@ For a cut view, press *Along X* or *Along Y* under *Cross section* (X toggles it
 
 The page never waits for the layout. Shapes are placed in short slices between frames, starting at the centre of the view. Switching a layer off is immediate; switching it on fills it in from there outwards.
 
+### Die shots
+
+`lithoview shot` renders the whole chip as a real die looks under a camera, instead of layer colours:
+
+```powershell
+lithoview shot chip.gds -o die.png
+lithoview shot chip.gds -o die.gif            # turning once, front to back
+lithoview shot chip.gds -o die.html           # drag to turn it
+lithoview shot chip.gds -o face.png --tilt 0 --spin 0 --vivid 1
+```
+
+The colours come from the optics of the stack:
+- **Thin-film interference.** Light reflects off the nitride cap, the oxide and the metal or silicon below, so the colour depends on how much dielectric covers each reflector and on the angle. The top films get thinner where the metal is dense, because polishing erodes it more, so blocks of different density take different colours.
+- **Diffraction.** Regular patterns act as gratings. Their pitch and direction come from the layout's edges, and they throw a rainbow that moves as the die turns.
+- **Dummy fill.** Empty areas get the square metal fill a foundry would add, kept away from drawn shapes.
+
+The die has a scribe border, a seal ring, sawn edges, and a ground back with the arcs of the grinding wheel. `--vivid` sets the colour saturation: 1 is physical, and the default of 1.8 resembles published die shots, which are usually enhanced. `--spin`, `--tilt` and `--turn` place the die. `--texture` sets the detail of the material maps (2048 texels on the long side by default).
+
+In the desktop viewer, press *Realistic* at the top of the 3D pane. Drag to turn the die and use the wheel to zoom. *Export* writes the same PNG, GIF and HTML.
+
 ## Use from an AI agent
 
 `lithoview mcp` is a Model Context Protocol server on stdin/stdout. For Claude Code:

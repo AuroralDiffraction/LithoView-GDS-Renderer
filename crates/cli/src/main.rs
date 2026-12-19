@@ -176,6 +176,45 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         opacity: Vec<String>,
     },
+    /// Realistic die shot with thin-film colours and diffraction: .png, a turning .gif, or an
+    /// interactive .html
+    Shot {
+        #[command(flatten)]
+        src: Source,
+        /// Output file: .png, .gif or .html
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(short = 'W', long)]
+        width: Option<usize>,
+        #[arg(short = 'H', long)]
+        height: Option<usize>,
+        /// dark, light or #rrggbb
+        #[arg(short, long, default_value = "dark")]
+        background: String,
+        /// Turn of the die in its own plane, degrees
+        #[arg(long, allow_hyphen_values = true)]
+        spin: Option<f64>,
+        /// Tilt about the screen's horizontal axis, degrees: 0 faces the viewer, -90 lies flat
+        #[arg(long, allow_hyphen_values = true)]
+        tilt: Option<f64>,
+        /// Turn about the screen's vertical axis, degrees; 180 shows the back
+        #[arg(long, allow_hyphen_values = true)]
+        turn: Option<f64>,
+        #[arg(long, default_value_t = 1.0)]
+        zoom: f64,
+        /// Texels on the longer side of the material maps
+        #[arg(long, default_value_t = 2048)]
+        texture: usize,
+        /// Saturation of the film colours: 1 is physical, die shots are usually enhanced
+        #[arg(long, default_value_t = 1.8)]
+        vivid: f64,
+        /// GIF: number of frames for one turn
+        #[arg(long, default_value_t = 48)]
+        frames: usize,
+        /// GIF: seconds for one turn
+        #[arg(long, default_value_t = 4.0)]
+        seconds: f64,
+    },
     /// Export .glb, .obj, .stl or an interactive .html
     Export {
         #[command(flatten)]
@@ -358,6 +397,43 @@ fn run(cli: Cli) -> Result<()> {
                     "zoom": zoom, "z_scale": z_scale, "explode": explode, "substrate": !no_substrate, "translucent": translucent}),
             );
             save(&pic, ops::view3d(&with_opacity(src.open()?, &opacity)?, &a)?, t)?;
+        }
+        Cmd::Shot { src, output, width, height, background, spin, tilt, turn, zoom, texture, vivid, frames, seconds } => {
+            use litho_core::shot::{Shot, ShotOpts};
+            let e = ext(&output);
+            if !["png", "gif", "html"].contains(&e.as_str()) {
+                bail!("die shots are written as .png, .gif or .html");
+            }
+            if !(64..=8192).contains(&texture) {
+                bail!("--texture must be between 64 and 8192");
+            }
+            let s = src.open()?;
+            let shot = Shot::build(&s.scene, texture);
+            let gif = e == "gif";
+            let d = ShotOpts::default();
+            let o = ShotOpts {
+                width: width.unwrap_or(if gif { 560 } else { d.width }).clamp(16, 8192),
+                height: height.unwrap_or(if gif { 560 } else { d.height }).clamp(16, 8192),
+                spin: spin.unwrap_or(if gif { 0.0 } else { d.spin }),
+                tilt: tilt.unwrap_or(if gif { -12.0 } else { d.tilt }),
+                turn: turn.unwrap_or(d.turn),
+                background: match background.as_str() {
+                    "dark" => d.background,
+                    "light" => [236, 237, 241],
+                    c => litho_core::tech::parse_color(c).ok_or_else(|| anyhow::anyhow!("background must be dark, light or #rrggbb"))?,
+                },
+                aa: if gif { 2 } else { 3 },
+                zoom,
+                vivid,
+            };
+            let bytes = match e.as_str() {
+                "png" => litho_core::shot::render(&shot, &o).png()?,
+                "gif" => litho_core::shot::gif(&shot, &o, frames, seconds)?,
+                _ => litho_core::shot::html(&shot, &s.scene, &o)?.into_bytes(),
+            };
+            std::fs::write(&output, &bytes).with_context(|| format!("cannot write {}", output.display()))?;
+            println!("{}", json!({"output": output.display().to_string(), "bytes": bytes.len(), "texture": [shot.w, shot.h],
+                "layers": shot.layers.iter().map(|l| &l.name).collect::<Vec<_>>(), "ms": t.elapsed().as_millis()}));
         }
         Cmd::Export { src, sel, output, region: r, z_scale, explode, substrate, instancing, max_triangles, translucent, opacity } => {
             let a = args(

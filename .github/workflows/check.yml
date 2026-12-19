@@ -61,7 +61,10 @@ jobs:
           "$program" view3d --translucent demo.gds -o translucent.png
           "$program" export demo.gds -o demo.html
           "$program" export demo.gds -o demo.glb
-          for f in top.png section.png view3d.png translucent.png demo.html demo.glb; do test -s "$f"; done
+          "$program" shot demo.gds -o shot.png -W 320 -H 240 --texture 512
+          "$program" shot demo.gds -o shot.gif -W 96 -H 96 --frames 6 --texture 256
+          "$program" shot demo.gds -o shot.html --texture 256
+          for f in top.png section.png view3d.png translucent.png demo.html demo.glb shot.png shot.gif shot.html; do test -s "$f"; done
 
       # Reports lints without failing the build; existing warnings are style only.
       - name: Clippy
