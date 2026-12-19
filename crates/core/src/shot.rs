@@ -508,7 +508,7 @@ pub const SHEEN: f64 = 0.7;
 pub const GLOSS: f64 = 0.6;
 pub const MATTE: f64 = 0.015;
 /// Share of the rainbow colour in metal reflections.
-pub const IRIDESCENCE: f64 = 0.3;
+pub const IRIDESCENCE: f64 = 0.45;
 /// Size of the lights in sharp reflections, relative to their size elsewhere.
 pub const HIGHLIGHT: f64 = 0.3;
 /// Soft sheen of metal.
@@ -567,12 +567,13 @@ fn lights() -> [Light; 5] {
     // Tall, narrow strip softboxes, as in product photography: they show as vertical bars
     // in the reflections.
     [
-        // Strip above and behind: what a tilted die mirrors.
-        Light { dir: DVec3::new(0.0, 0.75, -0.66).normalize(), radius: 0.09, length: 0.45, color: [0.3, 0.3, 0.32] },
-        // Key strip left, warm.
-        Light { dir: DVec3::new(-0.5, 0.25, 0.83).normalize(), radius: 0.09, length: 0.6, color: [0.75, 0.72, 0.68] },
-        // Fill strip right, cool.
-        Light { dir: DVec3::new(0.62, 0.1, 0.78).normalize(), radius: 0.07, length: 0.6, color: [0.5, 0.56, 0.64] },
+        // Main softbox above and behind, where a straight die at the default tilt mirrors
+        // it: reflections are strongest with the die straight and fade as it turns. It is
+        // wide enough to light the whole die and long enough for the tilt range.
+        Light { dir: DVec3::new(0.0, 0.9, -0.44).normalize(), radius: 0.24, length: 0.5, color: [0.4, 0.4, 0.42] },
+        // Weak strips left and right, so a turned die still catches some light.
+        Light { dir: DVec3::new(-0.6, 0.45, 0.66).normalize(), radius: 0.07, length: 0.5, color: [0.32, 0.3, 0.28] },
+        Light { dir: DVec3::new(0.62, 0.4, 0.68).normalize(), radius: 0.06, length: 0.5, color: [0.24, 0.27, 0.32] },
         // Coaxial strip, as under a microscope: what makes a face-on die colourful.
         Light { dir: DVec3::new(0.0, 0.0, 1.0), radius: 0.16, length: 0.5, color: [0.5, 0.5, 0.5] },
         // Low rim strip from behind.
@@ -623,7 +624,7 @@ pub struct ShotOpts {
 
 impl Default for ShotOpts {
     fn default() -> Self {
-        ShotOpts { width: 1200, height: 900, spin: -25.0, tilt: -58.0, turn: 0.0, background: [12, 13, 18], aa: 2, zoom: 1.0, vivid: 1.8 }
+        ShotOpts { width: 1200, height: 900, spin: 0.0, tilt: -58.0, turn: 0.0, background: [12, 13, 18], aa: 2, zoom: 1.0, vivid: 1.8 }
     }
 }
 

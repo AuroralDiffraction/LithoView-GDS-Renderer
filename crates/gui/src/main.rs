@@ -1621,7 +1621,7 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
             return;
         }
         let r = d.real.as_mut().unwrap();
-        for (t, spin, tilt, turn) in [("Angled", -25.0, -58.0, 0.0), ("Front", 0.0, 0.0, 0.0), ("Back", 0.0, 0.0, 180.0)] {
+        for (t, spin, tilt, turn) in [("Angled", 0.0, -58.0, 0.0), ("Front", 0.0, 0.0, 0.0), ("Back", 0.0, 0.0, 180.0)] {
             if ui.small_button(t).clicked() {
                 r.pose(spin, tilt, turn);
                 r.turning = false;
