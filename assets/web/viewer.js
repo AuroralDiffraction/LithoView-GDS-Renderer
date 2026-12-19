@@ -831,7 +831,7 @@ function zoom(x, y, k) {
 {
   const c = renderer.domElement, down = new Map();
   let held = null, gap = 0, moved = 0;
-  const at = e => [e.clientX - innerWidth / 2, e.clientY - innerHeight / 2];
+  const at = e => [e.clientX - innerWidth / 2, e.clientY - innerHeight / 2 + lift];
   const middle = () => { const v = [...down.values()]; return [(v[0][0] + v[1][0]) / 2, (v[0][1] + v[1][1]) / 2]; };
   c.addEventListener('contextmenu', e => e.preventDefault());
   c.addEventListener('pointerdown', e => {
@@ -944,12 +944,13 @@ function drawMap() {
   const go = p => { cam.t[0] = (p[0] - cx) * dbu; cam.t[1] = (p[1] - cy) * dbu; limit(true); };
   map.el.addEventListener('pointerdown', e => {
     map.el.setPointerCapture(e.pointerId);
-    const p = at(e), near = q => Math.hypot(q[0] - p[0], q[1] - p[1]) * map.k < 9, { a, b } = state.cut;
+    const reach = e.pointerType === 'touch' ? 2.2 : 1; // fingers are less exact
+    const p = at(e), near = q => Math.hypot(q[0] - p[0], q[1] - p[1]) * map.k < 9 * reach, { a, b } = state.cut;
     const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, off = Math.abs((p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])) / l * map.k;
     if (e.shiftKey) { state.cut.a = p; state.cut.b = p; state.cut.on = true; grab = { end: 'b' }; }
     else if (state.cut.on && near(a)) grab = { end: 'a' };
     else if (state.cut.on && near(b)) grab = { end: 'b' };
-    else if (state.cut.on && off < 5) grab = { line: p };
+    else if (state.cut.on && off < 5 * reach) grab = { line: p };
     else { grab = { go: true }; go(p); }
   });
   map.el.addEventListener('pointermove', e => {
@@ -969,12 +970,21 @@ function drawMap() {
   map.el.addEventListener('pointerup', () => { grab = null; });
 }
 
+// On phones the picture moves up, into the middle of what the bottom panels leave free.
+let lift = 0;
+function raise() {
+  const tops = innerWidth > 640 ? [] : [$('panel'), $('strip')].filter(p => !p.hidden).map(p => p.getBoundingClientRect().top);
+  lift = tops.length ? Math.max(0, Math.round((innerHeight - Math.min(...tops) - $('bar').getBoundingClientRect().bottom) / 2)) : 0;
+  renderer.domElement.style.transform = lift ? `translateY(${-lift}px)` : '';
+}
+
 // ---------------------------------------------------------------- section panel
 const strip = { el: $('strip'), window: null, hits: null, dirty: true };
 function drawStrip() {
   const c = strip.el, on = state.cut.on && state.panel;
   c.hidden = !on;
   $('hud').classList.toggle('up', on);
+  raise();
   if (!on) return;
   const r = Math.min(devicePixelRatio, 2), W = c.clientWidth, H = c.clientHeight, L = cutLine();
   if (c.width !== W * r || c.height !== H * r) { c.width = W * r; c.height = H * r; }
@@ -1097,12 +1107,25 @@ function slider(label, min, max, step, get, set, fmt) {
   pos.oninput = () => { cutOffset(+pos.value); apply(); };
   const kinds = [['Off', null], ['Along X', 'x'], ['Along Y', 'y']].map(([t, v]) => el('button', { textContent: t, onclick: () => setCut(v) }));
   const show = el('input', { type: 'checkbox', checked: true });
-  show.onchange = () => { state.panel = show.checked; strip.dirty = true; };
+  show.onchange = () => { state.panel = show.checked; strip.dirty = true; sync(); };
   const more = el('div', {}, el('div', { className: 'ctl two' }, el('span', { textContent: 'Position' }), pos),
     el('label', { className: 'check' }, show, 'Show the 2D section'),
     el('p', { className: 'hint', textContent: 'Drag the yellow line or its ends in the overview map. Shift-drag there draws a new line at any angle.' }));
   p.append(el('fieldset', {}, el('legend', { textContent: 'Cross section' }), el('div', { className: 'row' }, ...kinds), more));
+  // Every panel can be folded away. Small screens start with the layout alone.
+  const small = innerWidth <= 640 || innerHeight <= 500;
+  const open = { map: !small, controls: !small };
+  const fold = () => {
+    $('map').hidden = !open.map; p.hidden = !open.controls;
+    document.body.classList.toggle('controls', open.controls);
+    strip.dirty = true; sync();
+  };
+  const toggle = (text, id, flip) => { const b = el('button', { textContent: text, onclick: () => { flip(); fold(); } }); b.setAttribute('aria-controls', id); return b; };
+  const bar = [toggle('Map', 'map', () => { open.map = !open.map; }), toggle('Section', 'strip', () => { state.panel = !state.panel; }), toggle('Controls', 'panel', () => { open.controls = !open.controls; })];
+  $('bar').append(...bar);
   sync = () => {
+    [open.map, state.panel, open.controls].forEach((on, i) => bar[i].setAttribute('aria-expanded', on));
+    bar[1].hidden = !state.cut.on; show.checked = state.panel;
     const { a, b, on } = state.cut, k = !on ? 0 : Math.abs(a[1] - b[1]) < 1 ? 1 : Math.abs(a[0] - b[0]) < 1 ? 2 : -1;
     kinds.forEach((q, i) => q.setAttribute('aria-pressed', i === k));
     more.hidden = !on; pos.value = cutOffset();
@@ -1143,8 +1166,8 @@ function slider(label, min, max, step, get, set, fmt) {
   p.append(el('div', { className: 'row' }, el('button', { textContent: 'All layers', onclick: () => every(true) }), el('button', { textContent: 'None', onclick: () => every(false) })));
   p.append(el('table', {}, el('thead', {}, el('tr', {}, el('th', { textContent: 'Layer' }), head)), tb));
   mode();
-  p.hidden = false;
-  sync();
+  $('bar').hidden = false;
+  fold();
 }
 function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); if (map.r !== Math.min(devicePixelRatio, 2)) startMap(); strip.dirty = moved = draw = true; }
 addEventListener('resize', resize);

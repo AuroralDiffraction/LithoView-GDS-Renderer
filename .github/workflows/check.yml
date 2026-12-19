@@ -1,0 +1,68 @@
+# Builds and tests every pull request and every push to main.
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev
+
+      # A debug build, so that clap's checks of the command line options run too.
+      - name: Test
+        run: cargo test --locked --workspace
+
+      # cargo test builds only the test harnesses, not the programs themselves.
+      - name: Build
+        run: cargo build --locked --workspace
+
+      - name: Try the commands
+        run: |
+          program="$PWD/target/debug/lithoview"
+          cd "$RUNNER_TEMP"
+          "$program" demo -o demo.gds --columns 8 --rows 8
+          "$program" info demo.gds
+          "$program" top demo.gds -o top.png
+          "$program" section demo.gds -o section.png
+          "$program" view3d demo.gds -o view3d.png
+          "$program" view3d --translucent demo.gds -o translucent.png
+          "$program" export demo.gds -o demo.html
+          "$program" export demo.gds -o demo.glb
+          for f in top.png section.png view3d.png translucent.png demo.html demo.glb; do test -s "$f"; done
+
+      # Reports lints without failing the build; existing warnings are style only.
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets

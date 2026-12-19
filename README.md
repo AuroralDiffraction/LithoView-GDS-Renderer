@@ -60,7 +60,9 @@ lithoview query chip.gds --region 60,60,61,61 --layers M1
 
 ### The HTML viewer
 
-`lithoview export chip.gds -o chip.html` writes one file that works offline. It has the same mouse controls and overview map as the desktop viewer, plus touch.
+`lithoview export chip.gds -o chip.html` writes one file that works offline. It has the same mouse controls and overview map as the desktop viewer, plus touch: one finger orbits, two fingers pan and zoom.
+
+The *Map*, *Section* and *Controls* buttons at the top right fold each panel away. On phones the page starts with only the layout, and the controls open as a sheet at the bottom.
 
 For a cut view, press *Along X* or *Along Y* under *Cross section* (X toggles it). Move the cut with the slider, or drag the yellow line or its ends in the overview map. Shift-drag in the map draws a line at any angle. The 2D section appears at the bottom; wheel and drag zoom into it.
 

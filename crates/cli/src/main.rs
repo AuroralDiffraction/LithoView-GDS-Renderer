@@ -161,7 +161,7 @@ enum Cmd {
         #[arg(long)]
         no_substrate: bool,
         /// See through wires and vias to the devices below
-        #[arg(short, long)]
+        #[arg(long)]
         translucent: bool,
         /// Opacity of single layers in translucent views, such as met1=0.1,poly=0.8
         #[arg(long, value_delimiter = ',')]
@@ -186,7 +186,7 @@ enum Cmd {
         #[arg(long, default_value = "auto")]
         instancing: String,
         /// See through wires and vias to the devices below (HTML only)
-        #[arg(short, long)]
+        #[arg(long)]
         translucent: bool,
         /// Opacity of single layers in translucent views, such as met1=0.1,poly=0.8
         #[arg(long, value_delimiter = ',')]
@@ -429,4 +429,17 @@ fn bench(src: &Source) -> Result<()> {
     println!("{}", json!({"open_ms": open, "stored_polygons": s.lib.stored_polys(),
         "flattened_polygons": s.scene.lib.flat_counts()[s.scene.top], "views": views}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    /// Catches clashing option names, such as two options sharing a short flag,
+    /// which clap otherwise reports only when the command is run in a debug build.
+    #[test]
+    fn options_are_consistent() {
+        Cli::command().debug_assert();
+    }
 }
