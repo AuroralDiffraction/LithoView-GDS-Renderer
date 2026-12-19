@@ -49,13 +49,13 @@ fn tools() -> Value {
                 "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
         tool("view_3d", "Perspective 3D image of the layer stack. A region is cut out cleanly; `cut` removes everything right of a line and shows the cut face.",
             json!({"region": region, "cut": line, "azimuth": number("Degrees; 0 looks along +y"), "elevation": number("Degrees above the wafer"),
-                "zoom": number("1 fits the region"), "z_scale": number("Vertical exaggeration"), "substrate": boolean("Translucent silicon, default true"), "translucent": boolean("See through wires and vias to the devices below; opacities come from set_layers"),
+                "zoom": number("1 fits the region"), "z_scale": number("Vertical exaggeration"), "explode": number("Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout"), "substrate": boolean("Translucent silicon, default true"), "translucent": boolean("See through wires and vias to the devices below; opacities come from set_layers"),
                 "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
         tool("query_region", "Polygons touching a region, with layer, source cell, z range and points in um.",
             json!({"region": region, "layers": layers, "hide": hide, "limit": int("Default 200")}), json!(["region"]), true),
         tool("export_model", "Write a file: .glb, .obj, .stl (3D model) or .html (interactive three.js viewer).",
             json!({"output": string("Output path; the extension selects the format"), "region": region, "layers": layers, "hide": hide,
-                "z_scale": number("Vertical exaggeration"), "substrate": boolean("Include the silicon block"), "translucent": boolean("Start the .html viewer in translucent mode"),
+                "z_scale": number("Vertical exaggeration"), "explode": number("Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout"), "substrate": boolean("Include the silicon block"), "translucent": boolean("Start the .html viewer in translucent mode"),
                 "instancing": {"type": "string", "enum": ["auto", "shared", "merged"]}}), json!(["output"]), false),
     ])
 }

@@ -66,7 +66,7 @@ fn clip(o: DVec3, d: DVec3, r: &Rect, mut a: f64, mut b: f64) -> Option<(f64, f6
 impl Ray<'_> {
     /// Nearest distance at which a body counts as a surface. Faint ones never do.
     fn reach(&self, s: &Solid) -> f64 {
-        if self.sc.tech.alpha(s.layer) < 0.5 {
+        if self.sc.alpha3(s.layer, self.sc.tech.translucent) < 0.5 {
             f64::INFINITY
         } else if self.look.fade {
             self.sc.tech.fade_radius(s) * 0.6

@@ -165,6 +165,15 @@ pub enum Part {
 
 /// One extrudable body: a layer at one height range. Contacts and vias have several,
 /// one for each surface they can land on.
+/// A group of layers that rises together in the exploded view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lift {
+    Wells,
+    /// Poly, gate oxide, channels, source/drain and taps.
+    Devices,
+    Layer(usize),
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Solid {
     pub layer: usize,
@@ -530,6 +539,67 @@ impl Tech {
     }
 
     /// Derives every body's z range from the process order. z = 0 is the silicon surface.
+    /// Exploded view: which group a layer rises with. Wells (with the deep well) rise as
+    /// one layer, and so do the transistors: poly, gate oxide, channels, source/drain and
+    /// taps, so that each device stays in one piece. Metals, MiM plates and pads rise one by
+    /// one. Contacts and vias rise with nothing: [`explode`](Tech::explode) stretches them
+    /// into connectors between what they join. Silicon, isolation and masks stay.
+    pub fn lift(&self, layer: usize) -> Option<Lift> {
+        match self.layers[layer].kind {
+            Kind::Well | Kind::DeepWell => Some(Lift::Wells),
+            Kind::Diffusion | Kind::Channel | Kind::GateOxide | Kind::Poly => Some(Lift::Devices),
+            Kind::Metal | Kind::Mim | Kind::Pad => Some(Lift::Layer(layer)),
+            _ => None,
+        }
+    }
+    /// Groups that rise, bottom first: wells, transistors, then the back end in stack order.
+    /// Only groups with bodies in `solids` count.
+    pub fn lifts(&self, solids: &[Solid]) -> Vec<Lift> {
+        let mut out: Vec<Lift> = vec![];
+        let present = |g: Lift| solids.iter().any(|s| s.z1 > s.z0 && self.lift(s.layer) == Some(g));
+        for g in [Lift::Wells, Lift::Devices] {
+            if present(g) {
+                out.push(g);
+            }
+        }
+        out.extend((0..self.layers.len()).map(Lift::Layer).filter(|&g| present(g)));
+        out
+    }
+    /// Exploded view: each group of [`lifts`](Tech::lifts) rises by one more gap than the
+    /// one below it, so the layers float apart. `spread` is how far the top group rises, in
+    /// um. Contacts and vias become connectors: each spans from the top of the body it
+    /// lands on to the bottom of the one on top of it, both as they have risen.
+    pub fn explode(&self, solids: Vec<Solid>, spread: f64) -> Vec<Solid> {
+        if !spread.is_finite() || spread <= 0.0 {
+            return solids;
+        }
+        let order = self.lifts(&solids);
+        let gap = spread / order.len().max(1) as f64;
+        let rise = |s: &Solid| self.lift(s.layer).and_then(|g| order.iter().position(|&o| o == g)).map_or(0.0, |r| gap * (r + 1) as f64);
+        let connector = |s: &Solid| matches!(self.layers[s.layer].kind, Kind::Contact | Kind::Via);
+        // Heights are global, so what a connector joins follows from heights alone: the
+        // highest body ending at or below its foot and the lowest starting at or above its top.
+        let ends: Vec<(f64, f64, f64)> = solids.iter().filter(|s| s.z1 > s.z0 && !connector(s)).map(|s| (s.z0, s.z1, rise(s))).collect();
+        solids
+            .into_iter()
+            .map(|mut s| {
+                if connector(&s) {
+                    let below = ends.iter().filter(|e| e.1 <= s.z0 + 1e-6).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(0.0, |e| e.2);
+                    let above = ends.iter().filter(|e| e.0 >= s.z1 - 1e-6).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(below, |e| e.2);
+                    s.z0 += below;
+                    s.z1 += above;
+                    s.slope_from = s.z0;
+                } else {
+                    let d = rise(&s);
+                    s.z0 += d;
+                    s.z1 += d;
+                    s.slope_from += d;
+                }
+                s
+            })
+            .collect()
+    }
+
     pub fn solids(&self) -> Vec<Solid> {
         let sti = self.sti();
         let junction = self.thick(Kind::Diffusion).unwrap_or(0.1).min(sti * 0.9);

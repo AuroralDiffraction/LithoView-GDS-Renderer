@@ -92,11 +92,31 @@ pub struct SCell {
     pub cov: Vec<Cov>,
 }
 
+/// Exploded view: colour and opacity of contacts and vias, which become thin connectors
+/// between the layers they join. Faint, so that the metals lead.
+pub const CONNECTOR: [u8; 3] = [154, 163, 173];
+pub const CONNECTOR_ALPHA: f32 = 0.35;
+
+/// Exploded view: the plane under one rising group of layers.
+#[derive(Clone, Debug)]
+pub struct Plane {
+    pub lift: crate::tech::Lift,
+    pub name: String,
+    /// Layer id or a short word, for narrow spaces.
+    pub short: String,
+    /// Height of its bottom, um.
+    pub z: f64,
+}
+
 #[derive(Clone)]
 pub struct Scene {
     pub lib: Arc<Library>,
     pub tech: Tech,
     pub solids: Vec<Solid>,
+    /// Exploded view: spread of the layers above the silicon as a share of the layout's
+    /// larger side; 1 spreads them over that height. 0 is the real stack. Takes effect on
+    /// [`restack`](Scene::restack).
+    pub explode: f64,
     pub cells: Vec<SCell>,
     pub top: usize,
     /// Bodies that are cuts (contacts and vias).
@@ -172,12 +192,14 @@ impl Scene {
             sc.insts = insts;
             sc.nodes = nodes;
         }
-        Scene { lib, tech, solids, cells, top, cuts, doping, notes }
+        Scene { lib, tech, solids, explode: 0.0, cells, top, cuts, doping, notes }
     }
 
     /// Applies new thicknesses. Geometry is stored without heights, so this is instant.
     pub fn restack(&mut self) {
-        self.solids = self.tech.solids();
+        let e = self.extent();
+        let spread = self.explode * e.w().max(e.h()) * self.dbu();
+        self.solids = self.tech.explode(self.tech.solids(), spread);
     }
 
     /// Bit mask of the solids whose layers are visible. `flat` includes 2D-only markers.
@@ -214,6 +236,57 @@ impl Scene {
             }
         }
         (lo - self.tech.substrate, hi)
+    }
+    /// Exploded view: is this layer drawn as faint connectors (contacts and vias)?
+    pub fn connector(&self, layer: usize) -> bool {
+        self.explode.is_finite() && self.explode > 0.0 && matches!(self.tech.layers[layer].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via)
+    }
+    /// Colour of a layer in 3D views and sections: connectors are grey when exploded.
+    pub fn rgb3(&self, layer: usize) -> [u8; 3] {
+        if self.connector(layer) {
+            CONNECTOR
+        } else {
+            self.tech.rgb(layer)
+        }
+    }
+    /// Opacity of a layer in 3D views: connectors are faint when exploded.
+    pub fn alpha3(&self, layer: usize, translucent: bool) -> f32 {
+        if self.connector(layer) {
+            CONNECTOR_ALPHA
+        } else {
+            self.tech.alpha_in(layer, translucent)
+        }
+    }
+
+    /// Exploded view: one plane per rising group, at the bottom of its bodies, in um and
+    /// from the bottom up, for groups with solids in `mask`. Empty when not exploded.
+    pub fn layer_planes(&self, mask: u64) -> Vec<Plane> {
+        use crate::tech::Lift;
+        if !self.explode.is_finite() || self.explode <= 0.0 {
+            return vec![];
+        }
+        // Only layers that the open cell uses.
+        let mask = mask & self.top_cell().mask;
+        let mut out: Vec<Plane> = vec![];
+        for (i, s) in self.solids.iter().enumerate() {
+            let Some(g) = self.tech.lift(s.layer) else { continue };
+            if mask >> i & 1 == 0 || s.z1 <= s.z0 {
+                continue;
+            }
+            match out.iter_mut().find(|p| p.lift == g) {
+                Some(p) => p.z = p.z.min(s.z0),
+                None => {
+                    let (name, short) = match g {
+                        Lift::Wells => ("Wells".to_string(), "wells".to_string()),
+                        Lift::Devices => ("Transistors (poly, diffusion, taps)".to_string(), "devices".to_string()),
+                        Lift::Layer(l) => (self.tech.layers[l].name.clone(), self.tech.layers[l].id.clone()),
+                    };
+                    out.push(Plane { lift: g, name, short, z: s.z0 });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.z.total_cmp(&b.z));
+        out
     }
     /// Height of the back of the die in view units. Silicon down to the bottom of
     /// `z_range` follows the vertical exaggeration; the bulk below it is drawn true to size,
