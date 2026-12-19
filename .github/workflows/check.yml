@@ -45,6 +45,10 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
+      # cargo test builds only the test harnesses, not the programs themselves.
+      - name: Build
+        run: cargo build --locked --workspace
+
       - name: Try the commands
         run: |
           program="$PWD/target/debug/lithoview"
