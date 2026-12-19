@@ -127,6 +127,10 @@ pub struct Tech {
     /// Thickness of the die: silicon from the surface down to its back side.
     #[serde(default = "die")]
     pub die_thickness: f64,
+    /// Draw the die as thick as `die_thickness`. Off by default: below the wells the
+    /// silicon is a thin slab, which keeps 3D views tidy.
+    #[serde(default)]
+    pub die_to_scale: bool,
     /// Doping of active silicon without implant shapes: `n`, `p` or `none`. By default it
     /// follows from the implant masks that the file contains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,6 +273,7 @@ impl Tech {
             mim_dielectric: mimox(),
             substrate: 1.0,
             die_thickness: die(),
+            die_to_scale: false,
             layers,
         };
         t.complete();

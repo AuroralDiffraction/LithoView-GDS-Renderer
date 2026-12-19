@@ -261,7 +261,9 @@ scene.add(world);
 
 // Back side of the die. Silicon down to the bottom of zRange follows the Z exaggeration;
 // the bulk below it is drawn true to size, so a thick die does not dwarf the stack.
-const dieBottom = () => { const lo = zRange()[0]; return lo * state.z - Math.max(0, (tech.die_thickness ?? 300) + lo); };
+// As Scene::die_depth: the whole die when to scale, else a thin slab of 4 % of the layout.
+const dieDepth = () => { const d = tech.die_thickness ?? 300; return tech.die_to_scale ? d : Math.min(d, Math.max(1, 0.04 * layoutSize)); };
+const dieBottom = () => { const lo = zRange()[0]; return lo * state.z - Math.max(0, dieDepth() + lo); };
 const state = { z: meta.zScale, substrate: true, trench: true, trenchGlass: 0.35, fade: true, panel: true,
   // Section line in dbu. Its middle starts in the middle of the layout.
   cut: { on: false, a: [B[0], (B[1] + B[3]) / 2 + 0.5], b: [B[2], (B[1] + B[3]) / 2 + 0.5] } };
@@ -1271,12 +1273,16 @@ function slider(label, min, max, step, get, set, fmt) {
   p.append(el('div', { className: 'row' }, ...[['Iso', 30, 35], ['Top', 0, 89.9], ['Front', 0, 10], ['Side', 90, 10]].map(([t, a, e]) => el('button', { textContent: t, onclick: () => { settle(); cam.az = a; cam.el = e; limit(); } })),
     el('button', { textContent: 'Fit', onclick: () => view(30, 35) })));
   const check = (text, on, set) => { const c = el('input', { type: 'checkbox', checked: on }); c.onchange = () => set(c.checked); return [el('label', { className: 'check' }, c, text), c]; };
-  const die = el('input', { type: 'number', min: 0.1, max: 2000, step: 10, value: tech.die_thickness ?? 300, ariaLabel: 'Die thickness in µm', className: 'die' });
+  const die = el('input', { type: 'number', min: 0.1, max: 2000, step: 10, value: tech.die_thickness ?? 300, ariaLabel: 'Die thickness in µm', className: 'die', disabled: !tech.die_to_scale || !state.substrate });
   die.onchange = () => { const v = +die.value; if (v > 0 && v <= 2000) { tech.die_thickness = v; restyle(); section(); place(); } else die.value = tech.die_thickness ?? 300; };
+  const [scaleRow, scale] = check('Die to scale', !!tech.die_to_scale, v => { tech.die_to_scale = v; die.disabled = !v; restyle(); section(); place(); });
+  scaleRow.title = 'Draw the silicon as thick as the die. Off, it is a thin slab under the wells.';
+  scale.disabled = !state.substrate;
   const [glassRow, glassBox] = check('Translucent layers (T)', tech.translucent, v => { tech.translucent = v; mode(); restyle(); });
   p.append(el('fieldset', {}, el('legend', { textContent: 'View' }), glassRow,
     check('Fade layers near the camera', state.fade, v => { state.fade = v; draw = true; })[0],
-    check('Silicon substrate', state.substrate, v => { state.substrate = v; die.disabled = !v; restyle(); section(); })[0],
+    check('Silicon substrate', state.substrate, v => { state.substrate = v; die.disabled = !v || !tech.die_to_scale; scale.disabled = !v; restyle(); section(); })[0],
+    scaleRow,
     palettePicker(),
     el('label', { className: 'check', title: 'Silicon from the surface to the back of the die. Below the wells it is drawn true to size, whatever the Z scale.' }, die, ' Die thickness µm')));
   const used = new Set(topCell.cov.map(c => solids[c.s].layer));
