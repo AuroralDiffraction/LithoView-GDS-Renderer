@@ -45,7 +45,7 @@ precision highp float; precision highp int;
 uniform sampler2D uVis0, uVis1, uVis2, uAux, uPitch, uLut;
 uniform int uLayers; uniform vec2 uLutN; uniform float uOffset, uNoise, uVivid;
 uniform vec2 uSize; uniform float uThick; uniform mat3 uInv;
-uniform vec3 uLDir[5]; uniform float uLRad[5]; uniform vec3 uLCol[5];
+uniform vec3 uLDir[5]; uniform float uLRad[5]; uniform vec3 uLCol[5]; uniform float uLLen[5]; uniform float uIri;
 uniform vec3 uTint[12]; uniform float uMetal[12]; uniform vec3 uSiTint; uniform vec4 uLook; // base, sheen, rainbow, tint
 uniform vec3 uGloss; // gloss, matte, highlight size
 uniform float uSatin; uniform float uPolyShare;
@@ -56,7 +56,12 @@ vec3 envSized(vec3 d, float rough, float size) {
   float up = d.y * 0.5 + 0.5;
   vec3 c = vec3(0.03 + 0.05 * up, 0.035 + 0.055 * up, 0.05 + 0.08 * up);
   for (int i = 0; i < 5; i++) {
-    float ang = acos(clamp(dot(d, uLDir[i]), -1.0, 1.0));
+    // Vertical strip softbox: angle to its nearest point.
+    vec3 L = uLDir[i];
+    vec3 ax = vec3(0.0, 1.0, 0.0) - L * L.y;
+    ax = length(ax) > 1e-6 ? normalize(ax) : vec3(1.0, 0.0, 0.0);
+    float t = clamp(atan(dot(d, ax), dot(d, L)), -uLLen[i], uLLen[i]);
+    float ang = acos(clamp(dot(d, L * cos(t) + ax * sin(t)), -1.0, 1.0));
     float r = uLRad[i] * size + rough;
     c += uLCol[i] * sm(r * 1.25, r * 0.6, ang) * pow(uLRad[i] / r, 2.0);
   }
@@ -121,15 +126,18 @@ vec3 top(vec3 N, vec3 V, vec3 R, float cosv) {
   // As shot.rs: bare, shiny metal in its hue; everything else dark and glossy with a
   // slight rainbow and a faint matte sheen.
   vec4 v0 = texture2D(uVis0, f), v1 = texture2D(uVis1, f), v2 = texture2D(uVis2, f);
+  // As iridescence() in shot.rs: a rainbow colour running through the spectrum with angle,
+  // film clouds and position.
+  float phase = 0.3 + 2.4 * (1.0 - cosv) + 3.0 * off + 1.1 * (f.x + 0.5 * f.y);
+  vec3 iriS = spectral(400.0 + 280.0 * fract(phase));
+  vec3 iri = min(iriS / (dot(iriS, vec3(0.2126, 0.7152, 0.0722)) + 0.04), 2.5);
   vec3 dark = vec3(0.0), metalRgb = vec3(0.0); float used = 0.0, metal = 0.0;
   for (int i = 0; i < 12; i++) {
     if (i >= uLayers) break;
     float s = i < 4 ? v0[i] : i < 8 ? v1[i - 4] : v2[i - 8];
     if (s > 0.0) {
       if (uMetal[i] > 0.5) {
-        vec3 fm = saturate3(lut(i, cosv, off));
-        float lm = max(dot(fm, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
-        metalRgb += s * (0.45 + 0.5 * uTint[i]) * (0.85 + 0.15 * fm / lm);
+        metalRgb += s * ((0.45 + 0.5 * uTint[i]) * (1.0 - uIri) + iri * uIri);
         metal += s;
       } else dark += s * shade(lut(i, 1.0, off), uTint[i], uPolyShare);
       used += s;
@@ -216,6 +224,8 @@ async function start() {
       uSize: { value: new THREE.Vector2(W, H) }, uThick: { value: T }, uInv: { value: new THREE.Matrix3() },
       uLDir: { value: L.map(l => new THREE.Vector3(l[0], l[1], l[2]).normalize()) },
       uLRad: { value: L.map(l => l[3]) },
+      uLLen: { value: L.map(l => l[7]) },
+      uIri: { value: meta.iridescence },
       uLCol: { value: L.map(l => new THREE.Vector3(l[4], l[5], l[6])) },
       uTint: { value: Array.from({ length: 12 }, (_, i) => new THREE.Vector3(...(meta.tints[i] || [0, 0, 0]))) },
       uMetal: { value: Array.from({ length: 12 }, (_, i) => meta.metal[i] ? 1 : 0) },

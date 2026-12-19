@@ -390,6 +390,17 @@ pub fn rgb_weights() -> Vec<[f64; 3]> {
 }
 
 /// Colour of light of one wavelength, linear RGB, peak about 1.
+/// The rainbow colour of metal seen at `cos_v`, with the film offset `off` (um) and the
+/// position on the die shifting it: brightness about 1, fully saturated.
+pub fn iridescence(cos_v: f64, off: f64, fx: f64, fy: f64) -> [f64; 3] {
+    let phase = 0.3 + 2.4 * (1.0 - cos_v) + 3.0 * off + 1.1 * (fx + 0.5 * fy);
+    let nm = 400.0 + 280.0 * (phase - phase.floor());
+    let s = spectral(nm);
+    let l = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
+    let k = 1.0 / (l + 0.04);
+    s.map(|v| (v * k).min(2.5))
+}
+
 pub fn spectral(nm: f64) -> [f64; 3] {
     let c = xyz_rgb(cie(nm));
     let k = 0.55;
@@ -492,15 +503,17 @@ pub fn thickness_noise(x: f64, y: f64) -> f64 {
 pub const NOISE_UM: f64 = 0.035;
 /// Soft light on the face-on film colours, mirror strength of metal, and rainbow strength.
 pub const BASE_LIGHT: f64 = 0.3;
-pub const SHEEN: f64 = 1.0;
+pub const SHEEN: f64 = 0.7;
 /// Sharp and broad (matte) reflections of the glossy non-metal surface.
-pub const GLOSS: f64 = 1.6;
-pub const MATTE: f64 = 0.05;
+pub const GLOSS: f64 = 0.6;
+pub const MATTE: f64 = 0.015;
+/// Share of the rainbow colour in metal reflections.
+pub const IRIDESCENCE: f64 = 0.5;
 /// Size of the lights in sharp reflections, relative to their size elsewhere.
 pub const HIGHLIGHT: f64 = 0.3;
 /// Soft sheen of metal.
 pub const SATIN: f64 = 0.6;
-pub const RAINBOW: f64 = 0.75;
+pub const RAINBOW: f64 = 1.0;
 /// Range of grating pitches, um.
 pub const PITCH: [f64; 2] = [0.8, 8.0];
 
@@ -527,24 +540,43 @@ fn value_noise(x: f64, y: f64) -> f64 {
 // ---------------------------------------------------------------- lighting
 
 /// A soft light in camera space: direction towards it, angular radius (rad), colour.
+/// A vertical strip softbox: centred on `dir`, `radius` wide and `length` (rad) half-long
+/// along the camera's vertical.
 struct Light {
     dir: DVec3,
     radius: f64,
+    length: f64,
     color: [f64; 3],
 }
 
+impl Light {
+    /// The strip's axis: camera up, square to `dir`.
+    fn axis(&self) -> DVec3 {
+        (DVec3::Y - self.dir * self.dir.y).normalize_or(DVec3::X)
+    }
+    /// Angle from `d` to the nearest point of the strip.
+    fn angle(&self, d: DVec3) -> f64 {
+        let a = self.axis();
+        let t = d.dot(a).atan2(d.dot(self.dir)).clamp(-self.length, self.length);
+        let p = self.dir * t.cos() + a * t.sin();
+        d.dot(p).clamp(-1.0, 1.0).acos()
+    }
+}
+
 fn lights() -> [Light; 5] {
+    // Tall, narrow strip softboxes, as in product photography: they show as vertical bars
+    // in the reflections.
     [
-        // Large overhead softbox: what a tilted die mirrors.
-        Light { dir: DVec3::new(0.0, 0.9, -0.42).normalize(), radius: 0.32, color: [0.22, 0.22, 0.24] },
-        // Key softbox upper left, warm.
-        Light { dir: DVec3::new(-0.45, 0.6, 0.66).normalize(), radius: 0.34, color: [0.6, 0.58, 0.55] },
-        // Fill right, cool.
-        Light { dir: DVec3::new(0.7, 0.2, 0.68).normalize(), radius: 0.24, color: [0.4, 0.45, 0.52] },
-        // Coaxial light, as under a microscope: what makes a face-on die colourful.
-        Light { dir: DVec3::new(0.0, 0.0, 1.0), radius: 0.5, color: [0.45, 0.45, 0.45] },
-        // Low rim from behind.
-        Light { dir: DVec3::new(0.15, -0.55, -0.8).normalize(), radius: 0.45, color: [0.7, 0.75, 0.9] },
+        // Strip above and behind: what a tilted die mirrors.
+        Light { dir: DVec3::new(0.0, 0.75, -0.66).normalize(), radius: 0.09, length: 0.45, color: [0.3, 0.3, 0.32] },
+        // Key strip left, warm.
+        Light { dir: DVec3::new(-0.5, 0.25, 0.83).normalize(), radius: 0.09, length: 0.6, color: [0.75, 0.72, 0.68] },
+        // Fill strip right, cool.
+        Light { dir: DVec3::new(0.62, 0.1, 0.78).normalize(), radius: 0.07, length: 0.6, color: [0.5, 0.56, 0.64] },
+        // Coaxial strip, as under a microscope: what makes a face-on die colourful.
+        Light { dir: DVec3::new(0.0, 0.0, 1.0), radius: 0.16, length: 0.5, color: [0.5, 0.5, 0.5] },
+        // Low rim strip from behind.
+        Light { dir: DVec3::new(0.15, -0.55, -0.8).normalize(), radius: 0.12, length: 0.5, color: [0.7, 0.75, 0.9] },
     ]
 }
 
@@ -557,7 +589,7 @@ fn env_sized(d: DVec3, rough: f64, size: f64, ls: &[Light]) -> [f64; 3] {
     let up = d.y * 0.5 + 0.5;
     let mut c = [0.03 + 0.05 * up, 0.035 + 0.055 * up, 0.05 + 0.08 * up];
     for l in ls {
-        let ang = d.dot(l.dir).clamp(-1.0, 1.0).acos();
+        let ang = l.angle(d);
         let r = l.radius * size + rough;
         let t = smooth(r * 1.25, r * 0.6, ang) * (l.radius / r).powi(2);
         for k in 0..3 {
@@ -848,6 +880,7 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
         let l = 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
         [0, 1, 2].map(|k| f[k] * (1.0 - share) + tint[k] * (0.2 + 1.3 * l) * share)
     };
+    let iri = iridescence(cos_v, off, fx, fy);
     let mut dark = [0.0; 3];
     let mut metal_rgb = [0.0; 3];
     let mut metal = 0.0;
@@ -856,11 +889,10 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
             let t = shot.layers[c].tint;
             if shot.layers[c].metal {
                 metal += vis[c];
-                // Reflectance of the bare metal, tinted by its hue and a little by the film.
-                let f = saturate(lut.get(c, cos_v, off), vivid);
-                let l = (0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]).max(1e-6);
+                // Reflectance of the bare metal: its hue, mixed with a rainbow colour that
+                // runs through the spectrum as the die turns, offset by the film clouds.
                 for k in 0..3 {
-                    metal_rgb[k] += vis[c] * (0.45 + 0.5 * t[k]) * (0.85 + 0.15 * f[k] / l);
+                    metal_rgb[k] += vis[c] * ((0.45 + 0.5 * t[k]) * (1.0 - IRIDESCENCE) + iri[k] * IRIDESCENCE);
                 }
             } else {
                 // Poly keeps most of its copper hue.
@@ -1068,7 +1100,8 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "metal": shot.layers.iter().map(|l| l.metal).collect::<Vec<_>>(),
         "siliconTint": SILICON_TINT,
         "look": {"polyShare": POLY_SHARE, "base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT, "gloss": GLOSS, "matte": MATTE, "highlight": HIGHLIGHT, "satin": SATIN},
-        "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2]]).collect::<Vec<_>>(),
+        "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2], l.length]).collect::<Vec<_>>(),
+        "iridescence": IRIDESCENCE,
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),
         "textures": {

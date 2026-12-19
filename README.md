@@ -87,7 +87,8 @@ lithoview shot chip.gds -o face.png --tilt 0 --spin 0 --vivid 1
 
 It looks like an enhanced die shot. It's built on the optics of the stack but tuned to look clean:
 - **Colour per area.** Each layer that shows from above has a die-shot hue: pale gold top metal, blue, teal, magenta and olive lower metals, copper-coloured poly and dark green silicon. These hues are blended with the thin-film interference colour of the nitride and oxide above it. The top films get thinner where the metal is dense, because polishing erodes it more, so blocks of different density take on clouds of different colour.
-- **Reflections and rainbows on metal only.** Metal also mirrors the studio lights, with a colour that shifts with the angle. Where its pattern is dense and regular, it acts as a grating and throws a rainbow that moves as the die turns. Silicon and poly keep their steady colour.
+- **Rainbow metal, matte-ish silicon.** Metal is bare and shiny, and its reflection runs through the spectrum as the die turns, sweeping across the die and broken up by the film clouds. Where the metal is dense and regular, it also acts as a grating and throws diffraction rainbows. Silicon and poly stay dark, with only a soft reflection of the lights.
+- **Strip lights.** The studio lights are tall, narrow vertical softboxes, so they show as bars in the reflections.
 
 The die has a scribe border, a seal ring, sawn edges, and a ground back with the arcs of the grinding wheel. `--vivid` sets the colour saturation (default 1.8). `--spin`, `--tilt` and `--turn` place the die. `--texture` sets the detail of the material maps (2048 texels on the long side by default).
 
