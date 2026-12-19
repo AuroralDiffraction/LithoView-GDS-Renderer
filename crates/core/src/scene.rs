@@ -215,6 +215,13 @@ impl Scene {
         }
         (lo - self.tech.substrate, hi)
     }
+    /// Height of the back of the die in view units. Silicon down to the bottom of
+    /// `z_range` follows the vertical exaggeration; the bulk below it is drawn true to size,
+    /// so a thick die does not dwarf an exaggerated stack. Never above `z_range`.
+    pub fn die_bottom(&self, mask: u64, z_scale: f64) -> f64 {
+        let lo = self.z_range(mask).0;
+        lo * z_scale - (self.tech.die_thickness + lo).max(0.0)
+    }
     pub fn dbu(&self) -> f64 {
         self.lib.dbu_um
     }

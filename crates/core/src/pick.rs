@@ -409,7 +409,8 @@ impl Mover<'_> {
         let eye = cam.eye();
         let e = self.sc.extent();
         let z = self.sc.z_range(self.mask);
-        let most = (e.w().max(e.h()) * self.sc.dbu()).max((z.1 - z.0) * cam.z_scale) * 4.0 + 5.0;
+        // Far enough to see the whole die, back side included.
+        let most = (e.w().max(e.h()) * self.sc.dbu()).max(z.1 * cam.z_scale - self.sc.die_bottom(self.mask, cam.z_scale)) * 4.0 + 5.0;
         let d = (p - eye).length().max(1e-9);
         let k = (k * d).clamp(MIN_DISTANCE.min(d), most.max(d * 0.9)) / d;
         if k == 1.0 {

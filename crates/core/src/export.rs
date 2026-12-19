@@ -311,7 +311,7 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
     }
     if o.substrate {
         let r = to_model.rect(&region);
-        let (lo, _) = sc.z_range(o.mask);
+        let lo = sc.die_bottom(o.mask, o.z_scale) / o.z_scale;
         let ring = [[r.x0 as i32, r.y0 as i32], [r.x1 as i32, r.y0 as i32], [r.x1 as i32, r.y1 as i32], [r.x0 as i32, r.y1 as i32]];
         let mut t = Tris::default();
         let flat = [[0.0; 2]; 4];

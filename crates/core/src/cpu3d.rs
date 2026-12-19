@@ -329,7 +329,9 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
     if o.substrate {
         // Silicon below, then the isolation that fills the trenches.
         let trench = if o.translucent { 0.35 } else { 0.9 };
-        for (z0, z1, rgb, alpha) in [(zr.0, -sc.tech.sti(), SILICON, 0.42), (-sc.tech.sti(), 0.0, STI, trench)] {
+        // The die ends at its back side; `z0 * zs` lands there.
+        let bottom = sc.die_bottom(o.mask, zs) / zs;
+        for (z0, z1, rgb, alpha) in [(bottom, -sc.tech.sti(), SILICON, 0.42), (-sc.tech.sti(), 0.0, STI, trench)] {
             buf.par_iter().for_each(|v| v.store(FAR, Relaxed));
             let cut_only: Vec<Plane> = if o.cut.is_some() { vec![*planes.last().unwrap()] } else { vec![] };
             draw_box(&ras, &region.scale(dbu), z0 * zs, z1 * zs, rgb, 1.0, &cut_only);

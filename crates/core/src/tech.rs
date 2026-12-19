@@ -124,6 +124,9 @@ pub struct Tech {
     /// Silicon drawn below the deepest well.
     #[serde(default = "one64")]
     pub substrate: f64,
+    /// Thickness of the die: silicon from the surface down to its back side.
+    #[serde(default = "die")]
+    pub die_thickness: f64,
     /// Doping of active silicon without implant shapes: `n`, `p` or `none`. By default it
     /// follows from the implant masks that the file contains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +145,12 @@ fn mimox() -> f64 {
 fn one64() -> f64 {
     1.0
 }
+/// A typical die after back grinding; whole wafers are 725 to 775 um.
+pub fn die() -> f64 {
+    300.0
+}
+/// Names that `set_thickness` takes for the whole die rather than a layer.
+pub const DIE_NAMES: [&str; 4] = ["die", "wafer", "die_thickness", "wafer_thickness"];
 
 /// Role of a body within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -250,6 +259,7 @@ impl Tech {
             gate_oxide: gox(),
             mim_dielectric: mimox(),
             substrate: 1.0,
+            die_thickness: die(),
             layers,
         };
         t.complete();
@@ -409,6 +419,13 @@ impl Tech {
     }
 
     pub fn set_thickness(&mut self, name: &str, um: f64) -> Result<()> {
+        if DIE_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+            if !(um.is_finite() && um > 0.0 && um <= 2000.0) {
+                bail!("die thickness must be between 0 and 2000 um, got {um}");
+            }
+            self.die_thickness = um;
+            return Ok(());
+        }
         let i = self.find(name)?;
         if matches!(self.layers[i].kind, Kind::Marker | Kind::Implant) {
             bail!("{} is a mask without a body; set the thickness of n_sd or another region instead", self.layers[i].id);

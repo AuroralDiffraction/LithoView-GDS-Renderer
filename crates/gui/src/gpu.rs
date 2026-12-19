@@ -527,10 +527,11 @@ impl Gpu {
             }
         }
         let key = format!(
-            "{cam:?} {size:?} {mask:x} {} {:p} {} {:?} {} {:?}",
+            "{cam:?} {size:?} {mask:x} {} {:p} {} {} {:?} {} {:?}",
             sc.top,
             sc.lib,
             f.substrate,
+            sc.tech.die_thickness,
             f.cut.map(|c| (c.0, c.1.slabs.len(), c.1.slabs.as_ptr())),
             f.trench,
             f.look
@@ -560,10 +561,9 @@ impl Gpu {
             }
         };
         let e = sc.extent().scale(sc.dbu());
-        let (lo, sti) = (sc.z_range(mask).0 * zs, -sc.tech.sti() * zs);
-        // The wafer is much thicker than the stack, so it fades out instead of ending.
-        let deep = lo - f.camera.distance * 0.35 - (sti - lo);
-        let mut fade: Option<([DVec3; 4], [u8; 3], DVec3)> = None;
+        let sti = -sc.tech.sti() * zs;
+        // Back side of the die.
+        let deep = sc.die_bottom(mask, zs);
         let mut back = 0;
         if let Some((_, s)) = f.cut {
             let d = DVec3::new(s.to[0] - s.from[0], s.to[1] - s.from[1], 0.0) / s.length.max(1e-12);
@@ -583,8 +583,7 @@ impl Gpu {
             if t1 > t0 {
                 if f.substrate {
                     let c = SILICON.map(|v| (v as f32 * 0.6) as u8);
-                    quad([at(t0, lo), at(t1, lo), at(t1, sti), at(t0, sti)], c, 255, n);
-                    fade = Some(([at(t0, deep), at(t1, deep), at(t1, lo), at(t0, lo)], c, n));
+                    quad([at(t0, deep), at(t1, deep), at(t1, sti), at(t0, sti)], c, 255, n);
                     back += 6;
                 }
                 if f.look.trench {
@@ -629,8 +628,8 @@ impl Gpu {
             // coinciding surfaces flicker.
             let well = sc.solids.iter().enumerate().find(|(i, s)| mask >> i & 1 == 1 && s.part == Part::Body && sc.tech.layers[s.layer].id == "pwell");
             let top = well.map_or(sti, |(_, w)| w.z0 * zs);
-            wall(deep, lo, SILICON, 0, 105);
-            wall(lo, top, SILICON, 105, 105);
+            wall(deep, top, SILICON, 105, 105);
+            tops.push((deep, SILICON, 105));
             if well.is_none() {
                 tops.push((sti - 0.01 - f.camera.distance * 1e-4, SILICON, 105));
             }
@@ -642,9 +641,6 @@ impl Gpu {
         }
         for (z, col, alpha) in tops {
             quad([DVec3::new(a, c, z), DVec3::new(b, c, z), DVec3::new(b, d, z), DVec3::new(a, d, z)], col, alpha, alpha, DVec3::Z);
-        }
-        if let Some((q, c, n)) = fade {
-            quad(q, c, 0, 254, n);
         }
         Plains { v, back, opaque }
     }

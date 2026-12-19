@@ -516,6 +516,27 @@ mod tests {
     }
 
     #[test]
+    fn die_has_a_back_side() {
+        let mut s = demo(4, 4);
+        let all = u64::MAX;
+        let lo = s.scene.z_range(all).0;
+        assert_eq!(s.scene.tech.die_thickness, crate::tech::die());
+        // The bulk below the wells is not exaggerated, so the die is thickness deep plus the
+        // exaggerated part above it.
+        assert!((s.scene.die_bottom(all, 1.0) + crate::tech::die()).abs() < 1e-9);
+        assert!((s.scene.die_bottom(all, 5.0) - (5.0 * lo - (crate::tech::die() + lo))).abs() < 1e-9);
+        s.set_thickness("die", 50.0).unwrap();
+        assert!((s.scene.die_bottom(all, 1.0) + 50.0).abs() < 1e-9);
+        s.set_thickness("Wafer", 725.0).unwrap();
+        assert_eq!(s.scene.tech.die_thickness, 725.0);
+        // Thinner than the wells: the silicon still reaches below them.
+        s.set_thickness("die", 0.1).unwrap();
+        assert_eq!(s.scene.die_bottom(all, 3.0), 3.0 * lo);
+        assert!(s.set_thickness("die", 0.0).is_err());
+        assert!(s.set_thickness("die", 5000.0).is_err());
+    }
+
+    #[test]
     fn remapping_extends_the_stack() {
         let mut s = demo(16, 16);
         s.set_thickness("M1", 0.5).unwrap();

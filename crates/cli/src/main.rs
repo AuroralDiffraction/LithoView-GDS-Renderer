@@ -39,7 +39,7 @@ struct Source {
     /// Assign a GDS layer, e.g. --map 68/20=M1 (repeatable)
     #[arg(long, value_name = "L/D=NAME")]
     map: Vec<String>,
-    /// Override a thickness in um, e.g. --thickness met1=0.5 (repeatable)
+    /// Override a thickness in um, e.g. --thickness met1=0.5 or die=100 (repeatable)
     #[arg(long, value_name = "LAYER=UM")]
     thickness: Vec<String>,
 }

@@ -522,6 +522,13 @@ impl App {
                 ui.menu_button("3D options", |ui| {
                     ui.checkbox(&mut d.look.fade, "Fade layers near the camera").on_hover_text("They become translucent, so that you can zoom in past them");
                     ui.checkbox(&mut d.substrate, "Silicon substrate");
+                    ui.add_enabled_ui(d.substrate, |ui| {
+                        ui.horizontal(|ui| {
+                            let dv = egui::DragValue::new(&mut d.s.scene.tech.die_thickness).range(0.1..=2000.0).speed(1.0).max_decimals(1).suffix(" µm");
+                            ui.add(dv).on_hover_text("Silicon from the surface to the back of the die. Below the wells it is drawn true to size, whatever the Z exaggeration.");
+                            ui.label("Die thickness");
+                        });
+                    });
                 });
                 ui.add(egui::Slider::new(&mut d.cam.z_scale, 1.0..=50.0).logarithmic(true).text("Z").custom_formatter(|v, _| format!("×{v:.1}")));
             }
