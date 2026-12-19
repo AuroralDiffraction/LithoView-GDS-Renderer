@@ -244,16 +244,21 @@ async function start() {
   const q = (axis, deg) => new THREE.Quaternion().setFromAxisAngle(axis, deg * Math.PI / 180);
   const X = new THREE.Vector3(1, 0, 0), Y = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
   const pose = (spin, tilt, turn) => q(Y, turn).multiply(q(X, tilt)).multiply(q(Z, spin));
-  // The die turns freely about the vertical and tilts only a little from its view.
-  const TILT = 15; // degrees either way
+  // The die turns freely about the vertical. It tilts from lying back (-85 degrees) to
+  // facing down (+60), never right over, slowing smoothly as it nears either end.
+  const TILT = [-85, 60], SOFT = 25; // degrees; the soft zone before each end
+  const tiltBy = (t, d) => {
+    const room = d < 0 ? t - TILT[0] : TILT[1] - t;
+    return t + d * Math.min(1, Math.max(room, 0) / SOFT);
+  };
   const views = { hero: [meta.view.spin, meta.view.tilt, meta.view.turn], front: [0, 0, 0], back: [0, 0, 180] };
-  let [pSpin, pTilt, pTurn] = views.hero, tilt0 = pTilt;
+  let [pSpin, pTilt, pTurn] = views.hero;
   let target = null; // [spin, tilt, turn] being eased to
   const go = v => {
     const [s, t, u] = views[v];
     // The nearest way round.
     target = [s, t, pTurn + ((((u - pTurn) % 360) + 540) % 360 - 180)];
-    tilt0 = t; vel = 0; spinning(false);
+    vel = 0; spinning(false);
   };
 
   let spin = false, vel = 0; // turning speed, degrees per second
@@ -284,7 +289,8 @@ async function start() {
     const d = [e.clientX - last[0], e.clientY - last[1]];
     last = [e.clientX, e.clientY]; lastT = now;
     pTurn += d[0] * 0.4;
-    pTilt = Math.min(tilt0 + TILT, Math.max(tilt0 - TILT, pTilt + d[1] * 0.25));
+    // Small steps, so the slowing near the ends is smooth even for fast drags.
+    for (let i = 0; i < 4; i++) pTilt = tiltBy(pTilt, d[1] * 0.25 / 4);
     vel = vel * 0.6 + (d[0] * 0.4 / dt) * 0.4;
   });
   const up = () => {

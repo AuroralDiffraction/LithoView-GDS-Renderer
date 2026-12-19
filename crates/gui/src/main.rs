@@ -118,17 +118,24 @@ enum Done {
 }
 
 /// Realistic die shot mode of the 3D pane: material maps and the current pose.
-/// How far the realistic view tilts either way of its view, degrees.
-const REAL_TILT: f64 = 15.0;
+/// The realistic view tilts from lying back to facing down, never right over, degrees,
+/// slowing smoothly over `REAL_SOFT` degrees before either end.
+const REAL_TILT: [f64; 2] = [-85.0, 60.0];
+const REAL_SOFT: f64 = 25.0;
+
+/// Tilt `t` by `d` degrees, slowed near the ends of [`REAL_TILT`].
+fn tilt_by(t: f64, d: f64) -> f64 {
+    let room = if d < 0.0 { t - REAL_TILT[0] } else { REAL_TILT[1] - t };
+    t + d * (room.max(0.0) / REAL_SOFT).min(1.0)
+}
 
 struct Real {
     shot: std::sync::Arc<litho_core::shot::Shot>,
     lut: std::sync::Arc<litho_core::shot::Lut>,
-    /// Pose, degrees: the die turns freely about the vertical (`turn`) and tilts only
-    /// `REAL_TILT` either way of `tilt0`, the tilt of the chosen view.
+    /// Pose, degrees: the die turns freely about the vertical (`turn`) and tilts within
+    /// `REAL_TILT`.
     spin: f64,
     tilt: f64,
-    tilt0: f64,
     turn: f64,
     /// Turning speed, degrees per second, after a flick.
     vel: f64,
@@ -151,7 +158,6 @@ impl Real {
             lut: lut.into(),
             spin: o.spin,
             tilt: o.tilt,
-            tilt0: o.tilt,
             turn: o.turn,
             vel: 0.0,
             zoom: 1.0,
@@ -163,7 +169,7 @@ impl Real {
         }
     }
     fn pose(&mut self, spin: f64, tilt: f64, turn: f64) {
-        (self.spin, self.tilt, self.tilt0, self.turn, self.vel) = (spin, tilt, tilt, turn, 0.0);
+        (self.spin, self.tilt, self.turn, self.vel) = (spin, tilt, turn, 0.0);
     }
     fn rot(&self) -> glam::DMat3 {
         let o = litho_core::shot::ShotOpts { spin: self.spin, tilt: self.tilt, turn: self.turn, ..Default::default() };
@@ -1552,7 +1558,9 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
     if resp.dragged() {
         let v = resp.drag_delta();
         r.turn += v.x as f64 * 0.45;
-        r.tilt = (r.tilt + v.y as f64 * 0.3).clamp(r.tilt0 - REAL_TILT, r.tilt0 + REAL_TILT);
+        for _ in 0..4 {
+            r.tilt = tilt_by(r.tilt, v.y as f64 * 0.3 / 4.0);
+        }
         r.vel = r.vel * 0.6 + v.x as f64 * 0.45 / dt * 0.4;
         moving = true;
     } else if r.vel.abs() > 2.0 {
