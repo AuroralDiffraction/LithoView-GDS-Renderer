@@ -50,7 +50,11 @@ impl Kind {
     /// Is this layer part of the top view (`flat`) or of sections and 3D views?
     pub fn shown(self, flat: bool) -> bool {
         // From the top, the gate hides its oxide completely.
-        if flat { self != Kind::GateOxide } else { !self.flat() }
+        if flat {
+            self != Kind::GateOxide
+        } else {
+            !self.flat()
+        }
     }
     /// Default opacity in the translucent mode: wires are faint, devices stay solid.
     pub fn glass(self) -> f32 {
@@ -88,6 +92,16 @@ pub struct Layer {
     /// Opacity in the translucent mode. By default it follows from the kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glass: Option<f32>,
+    /// Degrees from vertical. 0 is a vertical wall. Positive insets the top face.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sidewall_deg: f64,
+    /// Sloped step down from the top, in micrometres. Absent means the whole body slopes
+    /// (or stays vertical, when [`sidewall_deg`](Layer::sidewall_deg) is 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etch_depth_um: Option<f64>,
+}
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 fn yes() -> bool {
     true
@@ -150,6 +164,38 @@ pub struct Solid {
     /// Layer this body lands on, when that is not the default surface.
     pub lands_on: Option<usize>,
     pub part: Part,
+    /// Degrees from vertical, copied from the layer. 0 keeps a vertical prism.
+    pub sidewall_deg: f64,
+    /// Z where the wall starts to lean. Equals `z0` when the whole body slopes.
+    pub slope_from: f64,
+}
+
+impl Solid {
+    /// Height of the sloped step. The remainder below [`slope_from`](Solid::slope_from) is vertical.
+    pub fn slope_height(&self) -> f64 {
+        (self.z1 - self.slope_from).max(0.0)
+    }
+    /// Lateral inset of the top face, in micrometres per side. Positive shrinks the top.
+    pub fn run_um(&self) -> f64 {
+        let t = self.sidewall_deg.to_radians().tan();
+        if t.is_finite() {
+            self.slope_height() * t
+        } else {
+            0.0
+        }
+    }
+    /// [`run_um`](Solid::run_um) in database units.
+    pub fn run_dbu(&self, dbu: f64) -> f64 {
+        if dbu > 0.0 {
+            self.run_um() / dbu
+        } else {
+            0.0
+        }
+    }
+    /// The vertical foot has no height, so its wall triangles are skipped.
+    pub fn foot_degenerate(&self) -> bool {
+        self.slope_from <= self.z0 + 1e-9
+    }
 }
 
 /// Upper bound imposed by the visibility bit masks.
@@ -167,8 +213,7 @@ impl Tech {
             "gf180" | "gf180mcu" | "gf180mcud" => include_str!("../../../assets/tech/gf180mcu.json").to_string(),
             "ihp" | "sg13g2" | "ihp-sg13g2" => include_str!("../../../assets/tech/ihp-sg13g2.json").to_string(),
             "generic" => return Ok(Tech::generic(6, true, true)),
-            _ => std::fs::read_to_string(name)
-                .with_context(|| format!("no built-in tech or file named {name}; built-in: {:?}", builtin_names()))?,
+            _ => std::fs::read_to_string(name).with_context(|| format!("no built-in tech or file named {name}; built-in: {:?}", builtin_names()))?,
         };
         let mut t: Tech = serde_json::from_str(&text).with_context(|| format!("invalid tech description {name}"))?;
         t.complete();
@@ -307,11 +352,7 @@ impl Tech {
             }
         }
         let has = |id: &str| found.iter().any(|(i, _)| i == id);
-        let top = found
-            .iter()
-            .filter_map(|(i, _)| num(i, "met").or(num(i, "via").map(|v| v + 1)).or(num(i, "mim").map(|v| v + 1)))
-            .max()
-            .unwrap_or(1);
+        let top = found.iter().filter_map(|(i, _)| num(i, "met").or(num(i, "via").map(|v| v + 1)).or(num(i, "mim").map(|v| v + 1))).max().unwrap_or(1);
         if !["poly", "active", "met1", "nwell", "contact"].iter().any(|i| has(i)) {
             bail!("none of the {} names in the layer map that this layout uses look like wells, active, poly, contacts or metals", found.len() + unknown.len());
         }
@@ -420,6 +461,14 @@ impl Tech {
             if parse_color(&l.color).is_none() {
                 bail!("layer {}: bad colour {}, expected #rrggbb", l.id, l.color);
             }
+            if !(l.sidewall_deg.is_finite() && l.sidewall_deg.abs() < 80.0) {
+                bail!("layer {} sidewall angle must be finite and within ±80° of vertical, got {}", l.id, l.sidewall_deg);
+            }
+            if let Some(d) = l.etch_depth_um {
+                if !(d.is_finite() && d > 0.0 && d <= 1000.0) {
+                    bail!("layer {} etch depth must be between 0 and 1000 um, got {d}", l.id);
+                }
+            }
             if l.kind == Kind::Marker {
                 continue;
             }
@@ -430,7 +479,9 @@ impl Tech {
                 // The front end follows the declaration order of `Kind`.
                 k if k <= Kind::Poly => prev.is_none_or(|p| p.kind <= k),
                 Kind::Contact => prev.is_none_or(|p| p.kind <= Kind::Poly),
-                Kind::Metal => prev.is_none_or(|p| p.kind <= Kind::Contact || p.kind == Kind::Via),
+                // A metal may also follow another metal, so a rib can sit on a slab
+                // without a via between them. The running height still stacks them.
+                Kind::Metal => prev.is_none_or(|p| p.kind <= Kind::Contact || matches!(p.kind, Kind::Via | Kind::Metal)),
                 Kind::Mim => prev.is_some_and(|p| p.kind == Kind::Metal),
                 Kind::Via => prev.is_some_and(|p| matches!(p.kind, Kind::Metal | Kind::Mim)),
                 _ => metal_seen && prev.is_some_and(|p| p.kind == Kind::Metal),
@@ -478,7 +529,7 @@ impl Tech {
         let mut mim: Option<(f64, usize)> = None;
         for (i, l) in self.layers.iter().enumerate() {
             let t = l.thickness;
-            let mut push = |z0: f64, z1: f64, on: Option<usize>| out.push(Solid { layer: i, z0, z1, lands_on: on, part: Part::Body });
+            let mut push = |z0: f64, z1: f64, on: Option<usize>| out.push(body(l, i, z0, z1, on, Part::Body));
             match l.kind {
                 // Wells lie under the isolation and reach the surface only inside active.
                 Kind::Well => {
@@ -486,7 +537,7 @@ impl Tech {
                     let base = if l.id == "pwell" { -sti - 0.002 } else { -sti };
                     push(-well(t), base, None);
                     for (part, top) in [(Part::UnderDiffusion, -junction), (Part::UnderGate, -channel)] {
-                        out.push(Solid { layer: i, z0: base, z1: top, lands_on: None, part });
+                        out.push(body(l, i, base, top, None, part));
                     }
                 }
                 Kind::DeepWell => push(-t.max(well_depth + 0.05), -well_depth, None),
@@ -533,14 +584,22 @@ impl Tech {
     }
     pub fn alpha_in(&self, layer: usize, translucent: bool) -> f32 {
         let l = &self.layers[layer];
-        if translucent { l.glass.unwrap_or(l.kind.glass()) } else { l.opacity }
+        if translucent {
+            l.glass.unwrap_or(l.kind.glass())
+        } else {
+            l.opacity
+        }
     }
 
     /// Distance (um) at which a body starts to fade in front of the camera. It grows with
     /// the thickness, since thick metals are also wide. Silicon never fades.
     pub fn fade_radius(&self, s: &Solid) -> f64 {
         let l = &self.layers[s.layer];
-        if s.z1 <= 0.0 { 0.0 } else { (l.thickness * 4.0).clamp(0.8, 6.0) }
+        if s.z1 <= 0.0 {
+            0.0
+        } else {
+            (l.thickness * 4.0).clamp(0.8, 6.0)
+        }
     }
 
     pub fn rgb(&self, layer: usize) -> [u8; 3] {
@@ -576,8 +635,7 @@ impl Tech {
     pub fn add_markers(&mut self, lib: &Library, visible: bool, names: &[MapEntry]) -> usize {
         let mut dropped = 0;
         let mut n = self.solids().len();
-        for (i, (k, _)) in lib.layer_counts().into_iter().filter(|(k, _)| k.0 != DERIVED && self.lookup(*k).is_none()).collect::<Vec<_>>().into_iter().enumerate()
-        {
+        for (i, (k, _)) in lib.layer_counts().into_iter().filter(|(k, _)| k.0 != DERIVED && self.lookup(*k).is_none()).collect::<Vec<_>>().into_iter().enumerate() {
             if n >= MAX_SOLIDS {
                 dropped += 1;
                 continue;
@@ -598,6 +656,8 @@ impl Tech {
                 visible,
                 opacity: 0.35,
                 glass: None,
+                sidewall_deg: 0.0,
+                etch_depth_um: None,
             });
         }
         dropped
@@ -637,9 +697,7 @@ pub fn canonical(name: &str) -> Option<String> {
     let mut parts = lower.split(|c: char| c == '.' || c == ':' || c == '(' || c.is_whitespace()).filter(|s| !s.is_empty());
     let first = parts.next()?.to_string();
     if let Some(p) = parts.next() {
-        let drawing = ["drawing", "drw", "draw", "dg", "net", "drawn", "-"].contains(&p)
-            || p.parse::<u32>().is_ok()
-            || parse_key(p).is_some();
+        let drawing = ["drawing", "drw", "draw", "dg", "net", "drawn", "-"].contains(&p) || p.parse::<u32>().is_ok() || parse_key(p).is_some();
         let joined = format!("{first}{p}");
         if !drawing {
             // "Metal 1", "N Well", "Deep N-Well" and similar spaced names.
@@ -661,8 +719,7 @@ pub fn canonical(name: &str) -> Option<String> {
         "nwell" | "nw" | "nw1" | "nwell1" | "nwdrawing" | "nwel" | "nwellmask" => "nwell",
         "pwell" | "pw" | "pw1" | "pwel" | "lvpwell" => "pwell",
         "dnwell" | "dnw" | "dnw1" | "nbury" | "nburied" | "deepnwell" | "nbulay" | "nbl" | "tnw" | "triplewell" => "dnwell",
-        "active" | "activ" | "act" | "aa" | "od" | "diff" | "diffusion" | "rx" | "comp" | "tap" | "ndiff" | "pdiff"
-        | "ndiffusion" | "pdiffusion" | "oxide" | "fox" => "active",
+        "active" | "activ" | "act" | "aa" | "od" | "diff" | "diffusion" | "rx" | "comp" | "tap" | "ndiff" | "pdiff" | "ndiffusion" | "pdiffusion" | "oxide" | "fox" => "active",
         "nimplant" | "nplus" | "nimp" | "np" | "nsdm" | "nsd" | "nselect" | "ndif" => "nimplant",
         "pimplant" | "pplus" | "pimp" | "pp" | "psdm" | "psd" | "pselect" | "pdif" => "pimplant",
         "poly" | "po" | "po1" | "gt" | "pl" | "poly1" | "poly2" | "pc" | "gatpoly" | "gate" | "polysilicon" | "gc" | "gp" => "poly",
@@ -695,9 +752,7 @@ pub fn canonical(name: &str) -> Option<String> {
         "v" | "via" | "vi" => {
             // "via12" connects metal 1 and metal 2 when the digits are consecutive.
             let half = digits.len() / 2;
-            let pair = digits.len() >= 2
-                && digits.len() % 2 == 0
-                && digits[..half].parse::<usize>().ok().zip(digits[half..].parse::<usize>().ok()).is_some_and(|(a, b)| b == a + 1);
+            let pair = digits.len() >= 2 && digits.len() % 2 == 0 && digits[..half].parse::<usize>().ok().zip(digits[half..].parse::<usize>().ok()).is_some_and(|(a, b)| b == a + 1);
             let k = if pair { digits[..half].parse().ok()? } else { n };
             if !(1..=20).contains(&k) {
                 return None;
@@ -748,7 +803,37 @@ fn default_layer(id: &str) -> Option<Layer> {
             }
         }
     };
-    Some(Layer { id: id.into(), name, kind, thickness: t, color: color.into(), gds: vec![], visible, opacity: 1.0, glass: Some(kind.glass()) })
+    Some(Layer {
+        id: id.into(),
+        name,
+        kind,
+        thickness: t,
+        color: color.into(),
+        gds: vec![],
+        visible,
+        opacity: 1.0,
+        glass: Some(kind.glass()),
+        sidewall_deg: 0.0,
+        etch_depth_um: None,
+    })
+}
+
+/// Copies the layer's sidewall onto a body and clamps the sloped step to its height.
+fn body(layer: &Layer, i: usize, z0: f64, z1: f64, lands_on: Option<usize>, part: Part) -> Solid {
+    let h = (z1 - z0).max(0.0);
+    let sh = match layer.etch_depth_um {
+        Some(d) if d.is_finite() && d > 0.0 && h > 0.0 => d.min(h),
+        _ => h,
+    };
+    Solid {
+        layer: i,
+        z0,
+        z1,
+        lands_on,
+        part,
+        sidewall_deg: if h > 0.0 { layer.sidewall_deg } else { 0.0 },
+        slope_from: if h > 0.0 { z1 - sh } else { z0 },
+    }
 }
 
 /// One row of a layer map.
@@ -771,8 +856,24 @@ impl MapEntry {
     /// recognition marks do not; dummy fill does.
     pub fn printed(&self) -> bool {
         const YES: [&str; 18] = [
-            "drawing", "drw", "draw", "drawn", "dg", "net", "spnet", "via", "vianet", "fill", "dummy", "dm", "dum", "bar", "customfill",
-            "fillopc", "drawing1", "all",
+            "drawing",
+            "drw",
+            "draw",
+            "drawn",
+            "dg",
+            "net",
+            "spnet",
+            "via",
+            "vianet",
+            "fill",
+            "dummy",
+            "dm",
+            "dum",
+            "bar",
+            "customfill",
+            "fillopc",
+            "drawing1",
+            "all",
         ];
         self.purpose.is_empty() || self.purpose.to_lowercase().split([',', ' ']).any(|p| YES.contains(&p))
     }
@@ -839,9 +940,7 @@ pub fn parse_layermap(text: &str) -> Vec<MapEntry> {
         }
         let int = |s: &str| s.trim_end_matches(',').parse::<u16>().ok();
         // The first pair of numbers after the name is the stream layer and datatype.
-        let at = (1..w.len()).find(|&i| {
-            (i + 1 < w.len() && int(w[i]).is_some() && int(w[i + 1]).is_some()) || (w[i].contains('/') && parse_key(w[i]).is_some())
-        });
+        let at = (1..w.len()).find(|&i| (i + 1 < w.len() && int(w[i]).is_some() && int(w[i + 1]).is_some()) || (w[i].contains('/') && parse_key(w[i]).is_some()));
         let Some(i) = at else { continue };
         let key = match w[i].contains('/') {
             true => parse_key(w[i]).unwrap(),
@@ -868,11 +967,31 @@ mod tests {
     #[test]
     fn aliases() {
         for (n, id) in [
-            ("MET1", "met1"), ("M1", "met1"), ("metal_1", "met1"), ("Metal1.drawing", "met1"), ("met1.drawing - 68/20", "met1"),
-            ("Metal 1", "met1"), ("M10", "met10"), ("GatPoly.drawing", "poly"), ("PO", "poly"), ("OD", "active"), ("COMP", "active"),
-            ("V1", "via1"), ("VIA12", "via1"), ("via", "via1"), ("via23", "via2"), ("VIA910", "via9.5"), ("licon1", "contact"),
-            ("N-Well", "nwell"), ("N Well", "nwell"), ("Deep N-Well", "dnwell"), ("TopMetal1", "topmet1"), ("li1.drawing - 67/20", "li"),
-            ("NW", "nwell"), ("CO", "contact"), ("via10", "via10"),
+            ("MET1", "met1"),
+            ("M1", "met1"),
+            ("metal_1", "met1"),
+            ("Metal1.drawing", "met1"),
+            ("met1.drawing - 68/20", "met1"),
+            ("Metal 1", "met1"),
+            ("M10", "met10"),
+            ("GatPoly.drawing", "poly"),
+            ("PO", "poly"),
+            ("OD", "active"),
+            ("COMP", "active"),
+            ("V1", "via1"),
+            ("VIA12", "via1"),
+            ("via", "via1"),
+            ("via23", "via2"),
+            ("VIA910", "via9.5"),
+            ("licon1", "contact"),
+            ("N-Well", "nwell"),
+            ("N Well", "nwell"),
+            ("Deep N-Well", "dnwell"),
+            ("TopMetal1", "topmet1"),
+            ("li1.drawing - 67/20", "li"),
+            ("NW", "nwell"),
+            ("CO", "contact"),
+            ("via10", "via10"),
         ] {
             if id == "via9.5" {
                 continue; // ambiguous by nature
@@ -938,7 +1057,11 @@ mod tests {
         let names: Vec<_> = ["NW", "OD", "PO", "CO", "M1", "VIA12", "M2", "TopVia1", "TopMetal1", "foo"]
             .iter()
             .enumerate()
-            .map(|(i, n)| MapEntry { name: n.to_string(), purpose: String::new(), key: (i as u16, 0) })
+            .map(|(i, n)| MapEntry {
+                name: n.to_string(),
+                purpose: String::new(),
+                key: (i as u16, 0),
+            })
             .collect();
         let (t, unknown) = Tech::from_map(&names, None).unwrap();
         t.validate().unwrap();
@@ -949,25 +1072,35 @@ mod tests {
 
     #[test]
     fn layermaps() {
-        let parse = |t: &str| -> Vec<(String, Option<String>, LayerKey)> {
-            parse_layermap(t).into_iter().map(|e| (e.label(), e.target(), e.key)).collect()
-        };
+        let parse = |t: &str| -> Vec<(String, Option<String>, LayerKey)> { parse_layermap(t).into_iter().map(|e| (e.label(), e.target(), e.key)).collect() };
         let some = |s: &str| Some(s.to_string());
         // Virtuoso XStream map with comments and trailing columns.
         let v = parse("# layer purpose stream datatype\nM1\tdrawing\t31\t0\nM1 pin 131 0\nM1 dummy 31 1 maskColor 1\n; note\nOD drawing 6 0\nOD mark 154 12\nNT_N drawing 11 0\n");
-        assert_eq!(v, [
-            ("M1".into(), some("met1"), (31, 0)), ("M1 pin".into(), None, (131, 0)), ("M1 dummy".into(), some("met1"), (31, 1)),
-            ("OD".into(), some("active"), (6, 0)), ("OD mark".into(), None, (154, 12)), ("NT_N".into(), None, (11, 0)),
-        ]);
+        assert_eq!(
+            v,
+            [
+                ("M1".into(), some("met1"), (31, 0)),
+                ("M1 pin".into(), None, (131, 0)),
+                ("M1 dummy".into(), some("met1"), (31, 1)),
+                ("OD".into(), some("active"), (6, 0)),
+                ("OD mark".into(), None, (154, 12)),
+                ("NT_N".into(), None, (11, 0)),
+            ]
+        );
         // Technology file.
         let t = parse("techParams( (x 1) )\nstreamLayers(\n ( (\"PO\" \"drawing\") 17 0 t )\n ( \"CO\" 30 0 t )\n)\nother( (\"M9\" \"drawing\") 1 2 )");
         assert_eq!(t, [("PO".into(), some("poly"), (17, 0)), ("CO".into(), some("contact"), (30, 0))]);
         // Innovus map and plain names.
         let i = parse("METAL1 NET,SPNET 31 0\nMETAL1 LEFPIN 31 5\nNAME METAL1/PIN 131 0\nNWELL 64/20\nN Well 3/0\n");
-        assert_eq!(i, [
-            ("METAL1 NET,SPNET".into(), some("met1"), (31, 0)), ("METAL1 LEFPIN".into(), None, (31, 5)),
-            ("NWELL".into(), some("nwell"), (64, 20)), ("NWell".into(), some("nwell"), (3, 0)),
-        ]);
+        assert_eq!(
+            i,
+            [
+                ("METAL1 NET,SPNET".into(), some("met1"), (31, 0)),
+                ("METAL1 LEFPIN".into(), None, (31, 5)),
+                ("NWELL".into(), some("nwell"), (64, 20)),
+                ("NWell".into(), some("nwell"), (3, 0)),
+            ]
+        );
     }
 
     /// Metal options that a layout does not use leave no gap in its stack.

@@ -29,7 +29,13 @@ function stack() {
   const ptop = oxide + (poly >= 0 ? tech.layers[poly].thickness : 0);
   let z = ptop, floor = 0, mim = null;
   tech.layers.forEach((l, i) => {
-    const t = l.thickness, push = (z0, z1, part = false) => out.push({ layer: i, z0, z1, part });
+    const t = l.thickness, push = (z0, z1, part = false) => {
+      const h = Math.max(z1 - z0, 0);
+      let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
+      if (!(sh > 0)) sh = h;
+      sh = Math.min(Math.max(sh, 0), h);
+      out.push({ layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 });
+    };
     switch (l.kind) {
       case 'well': {
         // Below the isolation, then up to the junctions and up to the channels.
@@ -99,29 +105,101 @@ const usedSolids = topCell.cov.map(c => c.s);
 const cx = (B[0] + B[2]) / 2, cy = (B[1] + B[3]) / 2; // world origin, dbu
 const size = Math.max(B[2] - B[0], B[3] - B[1], 1) * dbu;
 
-// Extrudes a part to unit height. Edges are kept for the section faces.
+function inwardNormal(a, b) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1e-9;
+  return [-dy / l, dx / l];
+}
+function cornerInsets(ring) {
+  const n = ring.length;
+  return ring.map((_, i) => {
+    const prev = inwardNormal(ring[(i + n - 1) % n], ring[i]);
+    const next = inwardNormal(ring[i], ring[(i + 1) % n]);
+    const sx = prev[0] + next[0], sy = prev[1] + next[1], dot = prev[0] * next[0] + prev[1] * next[1];
+    let ox = sx / Math.max(1 + dot, 1e-3), oy = sy / Math.max(1 + dot, 1e-3);
+    const m = Math.hypot(ox, oy);
+    if (m > 2) { ox *= 2 / m; oy *= 2 / m; }
+    return [ox, oy];
+  });
+}
+function pointInset(ring, insets, p) {
+  for (let i = 0; i < ring.length; i++) if (ring[i][0] === p[0] && ring[i][1] === p[1]) return insets[i];
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i], b = ring[(i + 1) % ring.length];
+    const cross = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    if (cross === 0 && p[0] >= Math.min(a[0], b[0]) && p[0] <= Math.max(a[0], b[0]) && p[1] >= Math.min(a[1], b[1]) && p[1] <= Math.max(a[1], b[1])) return inwardNormal(a, b);
+  }
+  return [0, 0];
+}
+function collapseLimit(ring, insets) {
+  const area = pts => { let a = 0; for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p[0] * q[1] - q[0] * p[1]; } return a; };
+  const area0 = area(ring);
+  if (area0 <= 1e-6) return 0;
+  const at = s => area(ring.map((p, i) => [p[0] + insets[i][0] * s, p[1] + insets[i][1] * s]));
+  let hi = 1;
+  while (hi < 1e7 && at(hi) > area0 * 1e-4) hi *= 2;
+  if (at(hi) > area0 * 1e-4) return hi;
+  let lo = 0;
+  for (let k = 0; k < 28; k++) { const mid = (lo + hi) / 2; if (at(mid) > area0 * 1e-4) lo = mid; else hi = mid; }
+  return lo;
+}
+function patchSlope(mat, u) {
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = sh => {
+    if (prev) prev(sh);
+    sh.uniforms.uRun = u.run; sh.uniforms.uKnee = u.knee;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec2 aInset;\nattribute float aRole;\nattribute float aLimit;\nuniform float uRun;\nuniform float uKnee;\n')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        transformed.xy += aInset * (uRun > 0.0 ? min(uRun, aLimit) : uRun);
+        transformed.z = aRole > 1.5 ? 1.0 : (aRole > 0.5 ? uKnee : 0.0);`);
+  };
+  const oldKey = mat.customProgramCacheKey ? mat.customProgramCacheKey.bind(mat) : () => '';
+  mat.customProgramCacheKey = () => oldKey() + ':slope';
+}
+
+// Extrudes a part to unit height. The top cap carries an inset; z is applied by the solid's shader.
 function geometry(part) {
   if (part.geo) return part.geo;
-  const pos = [], idx = [];
+  const pos = [], idx = [], insetA = [], roleA = [], limitA = [];
+  const pushV = (x, y, z, ix, iy, role, lim) => { pos.push(x, y, z); insetA.push(ix, iy); roleA.push(role); limitA.push(lim); };
   let i = part.at;
   for (let k = 0; k < part.n; k++) {
-    const n = I[i], nt = I[i + 1], ne = I[i + 2], ring = i + 3, tri = ring + 2 * n, cap = ne ? tri + nt : ring, nv = ne || n;
+    const n = I[i], nt = I[i + 1], ne = I[i + 2], ringAt = i + 3, tri = ringAt + 2 * n, cap = ne ? tri + nt : ringAt, nv = ne || n;
     const tris = nt ? I.subarray(tri, tri + nt) : [0, 1, 2, 0, 2, 3];
-    for (const z of [1, 0]) {
+    const ring = [];
+    for (let v = 0; v < n; v++) ring.push([I[ringAt + 2 * v], I[ringAt + 2 * v + 1]]);
+    let area = 0;
+    for (let v = 0; v < n; v++) { const a = ring[v], b = ring[(v + 1) % n]; area += a[0] * b[1] - b[0] * a[1]; }
+    if (area < 0) ring.reverse();
+    const insets = cornerInsets(ring), lim = collapseLimit(ring, insets);
+    const at = p => pointInset(ring, insets, p);
+    for (const top of [1, 0]) {
       const b = pos.length / 3;
-      for (let v = 0; v < nv; v++) pos.push(I[cap + 2 * v], I[cap + 2 * v + 1], z);
-      for (let t = 0; t < tris.length; t += 3) z ? idx.push(b + tris[t], b + tris[t + 1], b + tris[t + 2]) : idx.push(b + tris[t], b + tris[t + 2], b + tris[t + 1]);
+      for (let v = 0; v < nv; v++) {
+        const p = [I[cap + 2 * v], I[cap + 2 * v + 1]];
+        const ins = top ? at(p) : [0, 0];
+        pushV(p[0], p[1], top, ins[0], ins[1], top ? 2 : 0, top ? lim : 0);
+      }
+      for (let t = 0; t < tris.length; t += 3) top ? idx.push(b + tris[t], b + tris[t + 1], b + tris[t + 2]) : idx.push(b + tris[t], b + tris[t + 2], b + tris[t + 1]);
     }
     for (let v = 0; v < n; v++) {
-      const w = (v + 1) % n, b = pos.length / 3;
-      const ax = I[ring + 2 * v], ay = I[ring + 2 * v + 1], bx = I[ring + 2 * w], by = I[ring + 2 * w + 1];
-      pos.push(ax, ay, 0, bx, by, 0, bx, by, 1, ax, ay, 1);
-      idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+      const w = (v + 1) % n, a = ring[v], b = ring[w], ia = insets[v], ib = insets[w];
+      let b0 = pos.length / 3;
+      pushV(a[0], a[1], 0, 0, 0, 1, 0); pushV(b[0], b[1], 0, 0, 0, 1, 0);
+      pushV(b[0], b[1], 1, ib[0], ib[1], 2, lim); pushV(a[0], a[1], 1, ia[0], ia[1], 2, lim);
+      idx.push(b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3);
+      b0 = pos.length / 3;
+      pushV(a[0], a[1], 0, 0, 0, 0, 0); pushV(b[0], b[1], 0, 0, 0, 0, 0);
+      pushV(b[0], b[1], 0, 0, 0, 1, 0); pushV(a[0], a[1], 0, 0, 0, 1, 0);
+      idx.push(b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3);
     }
     i += 3 + 2 * n + nt + 2 * ne;
   }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aInset', new THREE.Float32BufferAttribute(insetA, 2));
+  g.setAttribute('aRole', new THREE.Float32BufferAttribute(roleA, 1));
+  g.setAttribute('aLimit', new THREE.Float32BufferAttribute(limitA, 1));
   g.setIndex(idx);
   return part.geo = g;
 }
@@ -174,12 +252,21 @@ const styles = solids.map((q, s) => {
   glass.customProgramCacheKey = () => 'fade';
   const depth = new THREE.MeshBasicMaterial({ colorWrite: false, transparent: true, forceSinglePass: true, depthWrite: true, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 2 - s });
+  const slope = { run: { value: 0 }, knee: { value: 0 } };
+  patchSlope(solid, slope); patchSlope(glass, slope); patchSlope(depth, slope);
   const group = new THREE.Group(); // holds the height range, so changing the stack moves no geometry
   world.add(group);
-  return { solid, glass, depth, fade, group, see: false, pools: new Set(), valid: -1 };
+  return { solid, glass, depth, fade, slope, group, see: false, pools: new Set(), valid: -1 };
 });
 function heights() {
-  solids.forEach((q, s) => { const g = styles[s].group; g.position.z = q.z0; g.scale.z = Math.max(q.z1 - q.z0, 1e-9); g.visible = shown(s); });
+  solids.forEach((q, s) => {
+    const g = styles[s].group, h = Math.max(q.z1 - q.z0, 1e-9);
+    g.position.z = q.z0; g.scale.z = h; g.visible = shown(s);
+    const knee = q.slopeFrom ?? q.z0, sh = Math.max(q.z1 - knee, 0);
+    const tan = Math.tan((q.sidewall || 0) * Math.PI / 180);
+    styles[s].slope.run.value = (Number.isFinite(tan) ? tan : 0) * sh / dbu;
+    styles[s].slope.knee.value = Math.min(1, Math.max(0, (knee - q.z0) / h));
+  });
 }
 // Chooses the material of each solid for the current camera.
 function seeThrough() {
@@ -443,7 +530,12 @@ function hud() {
 // ---------------------------------------------------------------- section
 // Spans of every body, visible or not, along a line from `o` (dbu) in direction `d`, up to `len`.
 function spans(o, d, len, pxPerDbu) {
-  const hits = solids.map(() => []), nw = solidOf('nwell'), pw = solidOf('pwell');
+  const hits = solids.map(() => []), tops = solids.map(() => []), nw = solidOf('nwell'), pw = solidOf('pwell');
+  const runOf = s => {
+    const q = solids[s], sh = Math.max(q.z1 - (q.slopeFrom ?? q.z0), 0);
+    const tan = Math.tan((q.sidewall || 0) * Math.PI / 180);
+    return (Number.isFinite(tan) ? tan : 0) * sh / dbu;
+  };
   const clipLine = r => {
     let a = 0, b = len;
     for (const k of [0, 1]) {
@@ -459,22 +551,39 @@ function spans(o, d, len, pxPerDbu) {
         if (!clipLine(box(x, part.cov.b))) continue;
         let i = part.at;
         for (let k = 0; k < part.n; k++) {
-          const n = I[i], at = i + 3, cross = [];
-          const q = v => {
-            const px = I[at + 2 * v], py = I[at + 2 * v + 1];
-            const X = x[0] * px + x[1] * py + x[4] - o[0], Y = x[2] * px + x[3] * py + x[5] - o[1];
-            return [X * d[0] + Y * d[1], Y * d[0] - X * d[1]];
+          const n = I[i], at = i + 3;
+          const ring = [];
+          for (let v = 0; v < n; v++) ring.push([I[at + 2 * v], I[at + 2 * v + 1]]);
+          let area = 0;
+          for (let v = 0; v < n; v++) { const a = ring[v], b = ring[(v + 1) % n]; area += a[0] * b[1] - b[0] * a[1]; }
+          if (area < 0) ring.reverse();
+          const crossOf = pts => {
+            const q = p => {
+              const X = x[0] * p[0] + x[1] * p[1] + x[4] - o[0], Y = x[2] * p[0] + x[3] * p[1] + x[5] - o[1];
+              return [X * d[0] + Y * d[1], Y * d[0] - X * d[1]];
+            };
+            const cross = [];
+            let p = q(pts[pts.length - 1]);
+            for (const c0 of pts) {
+              const c = q(c0);
+              if ((p[1] > 0) !== (c[1] > 0)) cross.push(p[0] + (c[0] - p[0]) * p[1] / (p[1] - c[1]));
+              p = c;
+            }
+            cross.sort((a, b) => a - b);
+            const spans = [];
+            for (let v = 0; v + 1 < cross.length; v += 2) {
+              const a = Math.max(cross[v], 0), b = Math.min(cross[v + 1], len);
+              if (b > a) spans.push([a, b]);
+            }
+            return spans;
           };
-          let p = q(n - 1);
-          for (let v = 0; v < n; v++) {
-            const c = q(v);
-            if ((p[1] > 0) !== (c[1] > 0)) cross.push(p[0] + (c[0] - p[0]) * p[1] / (p[1] - c[1]));
-            p = c;
-          }
-          cross.sort((a, b) => a - b);
-          for (let v = 0; v + 1 < cross.length; v += 2) {
-            const a = Math.max(cross[v], 0), b = Math.min(cross[v + 1], len);
-            if (b > a) hits[part.cov.s].push([a, b]);
+          for (const s of crossOf(ring)) hits[part.cov.s].push(s);
+          const run = runOf(part.cov.s);
+          if (Math.abs(run) > 1e-9 && solids[part.cov.s].z1 > (solids[part.cov.s].slopeFrom ?? 0) + 1e-12) {
+            const insets = cornerInsets(ring), lim = collapseLimit(ring, insets);
+            const applied = run > 0 ? Math.min(run, lim) : run;
+            const off = ring.map((p, vi) => [p[0] + insets[vi][0] * applied, p[1] + insets[vi][1] * applied]);
+            for (const s of crossOf(off)) tops[part.cov.s].push(s);
           }
           i += 3 + 2 * n + I[i + 1] + 2 * I[i + 2];
         }
@@ -496,6 +605,13 @@ function spans(o, d, len, pxPerDbu) {
     }
     out[pw] = v;
   }
+  const unite = h => {
+    h.sort((a, b) => a[0] - b[0]);
+    const u = [];
+    for (const [a, b] of h) { const l = u[u.length - 1]; if (l && a <= l[1] + 1e-6) l[1] = Math.max(l[1], b); else u.push([a, b]); }
+    return u;
+  };
+  out.tops = tops.map(unite);
   return out;
 }
 // Keeps the last result, since switching a layer or changing a height does not affect it.
@@ -544,11 +660,13 @@ function section() {
     const n = [-d[1], d[0]], side = kept[0] * n[0] + kept[1] * n[1] > 0 ? 1 : -1;
     plane.normal.set(n[0] * side, n[1] * side, 0); plane.constant = -(X(0) * plane.normal.x + Y(0) * plane.normal.y);
     clip = [plane]; bodyClip = [bodyPlane]; bodyPlane.copy(plane);
-    const hits = faceSpans(o, d, len, 4000 / Math.max(size / dbu, 1)).map((h, s) => shown(s) ? h : []);
-    face = { d, o, hits };
-    const col = new THREE.Color(), quad = (P, C, t0, t1, z0, z1) => {
+    const raw = faceSpans(o, d, len, 4000 / Math.max(size / dbu, 1));
+    const hits = raw.map((h, s) => shown(s) ? h : []);
+    const tops = (raw.tops || []).map((h, s) => shown(s) ? h : []);
+    face = { d, o, hits, tops };
+    const col = new THREE.Color(), quad = (P, C, t0, t1, z0, z1, t0t = t0, t1t = t1) => {
       const v = (t, z) => P.push(X(t), Y(t), z);
-      v(t0, z0); v(t1, z0); v(t1, z1); v(t0, z0); v(t1, z1); v(t0, z1);
+      v(t0, z0); v(t1, z0); v(t1t, z1); v(t0, z0); v(t1t, z1); v(t0t, z1);
       for (let i = 0; i < 6; i++) C.push(col.r, col.g, col.b);
     };
     let ta = 0, tb = len; // silicon is limited to the layout
@@ -567,7 +685,15 @@ function section() {
       if (q.z1 <= q.z0) return;
       col.set(tech.layers[q.layer].color).multiplyScalar(0.92);
       // Well pieces overlap a little, or hairlines show between them.
-      for (const [a, b] of h) quad(P, C, a, b, q.part ? q.z0 - 0.01 : q.z0, q.z1);
+      const knee = q.slopeFrom ?? q.z0, sloped = Math.abs(q.sidewall || 0) > 1e-6 && q.z1 > knee + 1e-12;
+      const z0 = q.part ? q.z0 - 0.01 : q.z0;
+      for (const [a, b] of h) {
+        if (!sloped) { quad(P, C, a, b, z0, q.z1); continue; }
+        if (knee > q.z0 + 1e-9) quad(P, C, a, b, z0, knee);
+        let any = false;
+        for (const [c, e] of (tops[s] || [])) if (e > a && c < b) { any = true; quad(P, C, a, b, knee, q.z1, c, e); }
+        if (!any) { const m = (a + b) / 2; quad(P, C, a, b, knee, q.z1, m, m); }
+      }
     });
     setGeometry(caps, P, C, 3); setGeometry(capFade, FP, FC, 4); setGeometry(capBack, BP, BC, 3);
     capDepth.geometry = capBack.geometry; capDepth.visible = capBack.visible;
@@ -853,7 +979,10 @@ function drawStrip() {
   const r = Math.min(devicePixelRatio, 2), W = c.clientWidth, H = c.clientHeight, L = cutLine();
   if (c.width !== W * r || c.height !== H * r) { c.width = W * r; c.height = H * r; }
   const w = strip.window ||= [0, L.l], len = w[1] - w[0], o = [L.o[0] + L.d[0] * (L.at + w[0]), L.o[1] + L.d[1] * (L.at + w[0])];
-  const hits = strip.hits = stripSpans(o, L.d, len, W / len).map((h, s) => shown(s) ? h : []), [lo, hi0] = zRange(), hi = hi0 + (hi0 - lo) * 0.06;
+  const rawStrip = stripSpans(o, L.d, len, W / len);
+  const hits = strip.hits = rawStrip.map((h, s) => shown(s) ? h : []);
+  const stripTops = (rawStrip.tops || []).map((h, s) => shown(s) ? h : []);
+  const [lo, hi0] = zRange(), hi = hi0 + (hi0 - lo) * 0.06;
   const g = c.getContext('2d'), X = t => t / len * W, Y = z => H - (z - lo) / (hi - lo) * H;
   g.setTransform(r, 0, 0, r, 0, 0);
   g.fillStyle = '#383d45'; g.fillRect(0, 0, W, H);
@@ -862,7 +991,14 @@ function drawStrip() {
   hits.forEach((h, s) => {
     const q = solids[s];
     g.fillStyle = tech.layers[q.layer].color;
-    for (const [a, b] of h) g.fillRect(X(a), Y(q.z1), Math.max(X(b) - X(a), 0.5), Math.max(Y(q.z0) - Y(q.z1), 0.5));
+    const knee = q.slopeFrom ?? q.z0, sloped = Math.abs(q.sidewall || 0) > 1e-6 && q.z1 > knee + 1e-12;
+    for (const [a, b] of h) {
+      if (!sloped) { g.fillRect(X(a), Y(q.z1), Math.max(X(b) - X(a), 0.5), Math.max(Y(q.z0) - Y(q.z1), 0.5)); continue; }
+      if (knee > q.z0 + 1e-9) g.fillRect(X(a), Y(knee), Math.max(X(b) - X(a), 0.5), Math.max(Y(q.z0) - Y(knee), 0.5));
+      const bands = (stripTops[s] || []).filter(([c, e]) => e > a && c < b);
+      const draw = (c, e) => { g.beginPath(); g.moveTo(X(a), Y(knee)); g.lineTo(X(b), Y(knee)); g.lineTo(X(e), Y(q.z1)); g.lineTo(X(c), Y(q.z1)); g.fill(); };
+      if (bands.length) bands.forEach(([c, e]) => draw(c, e)); else draw((a + b) / 2, (a + b) / 2);
+    }
   });
   g.fillStyle = '#fff'; g.font = '11px system-ui';
   const step = 10 ** Math.floor(Math.log10((hi - lo) / 2));

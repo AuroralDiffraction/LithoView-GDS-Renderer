@@ -5,8 +5,9 @@
 //! the poly or capacitor plate they land on, even when those live in different cells.
 
 use crate::devices::classify;
-use crate::geom::{Rect, Xf};
+use crate::geom::{signed_area2, Rect, Xf};
 use crate::image::{ink, length_label, mix, nice, svg, Image, Prim};
+use crate::mesh::{collapse_limit, corner_insets, offset_ring};
 use crate::scene::Scene;
 use crate::tech::{Kind, Part, Tech};
 use crate::walk::{walk, Sink, View};
@@ -18,11 +19,27 @@ pub struct Slab {
     pub layer: String,
     #[serde(skip)]
     pub solid: usize,
-    /// Distance from the start of the cut, in micrometres.
+    /// Bottom edge, distance from the start of the cut, in micrometres.
     pub t0: f64,
     pub t1: f64,
+    /// Top edge. Equals `t0`/`t1` when the wall is vertical.
+    pub t0_top: f64,
+    pub t1_top: f64,
     pub z0: f64,
     pub z1: f64,
+}
+
+impl Slab {
+    /// Whether `(t, z)`, in micrometres, lies inside this trapezoid.
+    pub fn contains(&self, t: f64, z: f64) -> bool {
+        if z < self.z0 || z > self.z1 {
+            return false;
+        }
+        let span = (self.z1 - self.z0).max(1e-15);
+        let u = ((z - self.z0) / span).clamp(0.0, 1.0);
+        let (a, b) = (self.t0 + (self.t0_top - self.t0) * u, self.t1 + (self.t1_top - self.t1) * u);
+        t >= a.min(b) - 1e-9 && t <= a.max(b) + 1e-9
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,7 +59,8 @@ struct Line<'a> {
     len: f64,
     px_per_dbu: f64,
     hits: Vec<Vec<(f64, f64)>>,
-    cross: Vec<f64>,
+    /// Inset footprint of sloped bodies, in the same parameter as `hits`.
+    tops: Vec<Vec<(f64, f64)>>,
     mask: u64,
 }
 
@@ -78,9 +96,7 @@ impl View for Probe {
         let (hx, hy) = (r.w() * 0.5, r.h() * 0.5);
         let (mx, my) = (self.p.0 + self.d.0 * self.len * 0.5 - cx, self.p.1 + self.d.1 * self.len * 0.5 - cy);
         let h = self.len * 0.5;
-        mx.abs() <= hx + h * self.d.0.abs()
-            && my.abs() <= hy + h * self.d.1.abs()
-            && (mx * self.d.1 - my * self.d.0).abs() <= hx * self.d.1.abs() + hy * self.d.0.abs() + 1e-6
+        mx.abs() <= hx + h * self.d.0.abs() && my.abs() <= hy + h * self.d.1.abs() && (mx * self.d.1 - my * self.d.0).abs() <= hx * self.d.1.abs() + hy * self.d.0.abs() + 1e-6
     }
     fn px(&self, r: &Rect) -> f64 {
         r.w().max(r.h()) * self.k
@@ -94,27 +110,38 @@ impl Sink for Line<'_> {
             if self.mask >> part.cov.solid & 1 == 0 || self.clip(&xf.rect(&part.cov.bbox)).is_none() {
                 continue;
             }
+            let solid = &sc.solids[part.cov.solid as usize];
+            let sloped = solid.run_um().abs() > 1e-9 && solid.z1 > solid.slope_from + 1e-12;
             for k in part.start..part.end {
-                let ring = sc.poly(c, k as usize);
-                self.cross.clear();
-                let at = |q: &[i32; 2]| {
-                    let (x, y) = xf.apply(q[0] as f64, q[1] as f64);
-                    let (x, y) = (x - self.p.0, y - self.p.1);
-                    (x * self.d.0 + y * self.d.1, y * self.d.0 - x * self.d.1)
-                };
-                let mut a = at(&ring[ring.len() - 1]);
-                for q in ring {
-                    let b = at(q);
-                    if (a.1 > 0.0) != (b.1 > 0.0) {
-                        self.cross.push(a.0 + (b.0 - a.0) * a.1 / (a.1 - b.1));
-                    }
-                    a = b;
+                let mut ring = sc.poly(c, k as usize).to_vec();
+                if signed_area2(&ring) < 0.0 {
+                    ring.reverse();
                 }
-                self.cross.sort_by(f64::total_cmp);
-                for w in self.cross.chunks_exact(2) {
-                    let (s, e) = (w[0].max(0.0), w[1].min(self.len));
-                    if e > s {
-                        self.hits[part.cov.solid as usize].push((s, e));
+                let world: Vec<[f64; 2]> = ring
+                    .iter()
+                    .map(|q| {
+                        let (x, y) = xf.apply(q[0] as f64, q[1] as f64);
+                        [x, y]
+                    })
+                    .collect();
+                for (s, e) in crossings(&world, self.p, self.d, self.len) {
+                    self.hits[part.cov.solid as usize].push((s, e));
+                }
+                if sloped {
+                    let insets = corner_insets(&ring);
+                    let limit = collapse_limit(&ring, &insets) as f64;
+                    let run = solid.run_dbu(sc.dbu());
+                    let run = if run > 0.0 { run.min(limit) } else { run };
+                    let off = offset_ring(&ring, &insets, run);
+                    let world: Vec<[f64; 2]> = off
+                        .iter()
+                        .map(|q| {
+                            let (x, y) = xf.apply(q[0], q[1]);
+                            [x, y]
+                        })
+                        .collect();
+                    for (s, e) in crossings(&world, self.p, self.d, self.len) {
+                        self.tops[part.cov.solid as usize].push((s, e));
                     }
                 }
             }
@@ -204,9 +231,21 @@ fn section(sc: &Scene, p: (f64, f64), q: (f64, f64), mask: u64, px_per_dbu: Opti
     let helper = bits(&|i| matches!(kind(i), Kind::Active | Kind::Implant | Kind::Poly | Kind::Mim | Kind::Well));
     let derived = bits(&|i| kind(i).derived() || sc.solids[i].part != Part::Body);
     let seen = if masks { (mask | helper) & !derived } else { mask | helper };
-    let mut line = Line { sc, p, d, len, px_per_dbu: k, hits: vec![vec![]; sc.solids.len()], cross: vec![], mask: seen };
+    let nsolids = sc.solids.len();
+    let mut line = Line {
+        sc,
+        p,
+        d,
+        len,
+        px_per_dbu: k,
+        hits: vec![vec![]; nsolids],
+        tops: vec![vec![]; nsolids],
+        mask: seen,
+    };
     let probe = Probe { p, d, len, k: line.px_per_dbu };
     walk(sc, &probe, seen, if px_per_dbu.is_some() { 0.75 } else { 0.0 }, &mut line);
+    let sloped: Vec<bool> = sc.solids.iter().map(|s| s.run_um().abs() > 1e-9 && s.z1 > s.slope_from + 1e-12).collect();
+    let tops: Vec<Spans> = line.tops.into_iter().map(union).collect();
     let mut hits: Vec<Spans> = line.hits.into_iter().map(union).collect();
     let of = |hits: &[Spans], id: &str| -> Spans {
         let i = sc.tech.index(id).and_then(|l| sc.solids.iter().position(|s| s.layer == l));
@@ -251,15 +290,86 @@ fn section(sc: &Scene, p: (f64, f64), q: (f64, f64), mask: u64, px_per_dbu: Opti
         if mask >> i & 1 == 0 || s.z1 <= s.z0 {
             continue;
         }
-        let layer = &sc.tech.layers[s.layer].id;
-        out.slabs.extend(h.iter().map(|&(a, b)| Slab {
+        let layer = sc.tech.layers[s.layer].id.clone();
+        let rect = |a: f64, b: f64, z0: f64, z1: f64| Slab {
             layer: layer.clone(),
             solid: i,
             t0: a * dbu,
             t1: b * dbu,
-            z0: s.z0,
+            t0_top: a * dbu,
+            t1_top: b * dbu,
+            z0,
+            z1,
+        };
+        if !sloped[i] {
+            out.slabs.extend(h.iter().map(|&(a, b)| rect(a, b, s.z0, s.z1)));
+            continue;
+        }
+        let foot = s.slope_from > s.z0 + 1e-9;
+        if foot {
+            out.slabs.extend(h.iter().map(|&(a, b)| rect(a, b, s.z0, s.slope_from)));
+        }
+        let z0 = if foot { s.slope_from } else { s.z0 };
+        out.slabs.extend(pair_spans(h, &tops[i]).into_iter().map(|(a, b, c, d)| Slab {
+            layer: layer.clone(),
+            solid: i,
+            t0: a * dbu,
+            t1: b * dbu,
+            t0_top: c * dbu,
+            t1_top: d * dbu,
+            z0,
             z1: s.z1,
         }));
+    }
+    out
+}
+
+/// Parameter intervals where a polyline crosses the cut. Points are in the same units as `p`.
+fn crossings(pts: &[[f64; 2]], p: (f64, f64), d: (f64, f64), len: f64) -> Vec<(f64, f64)> {
+    let n = pts.len();
+    if n < 3 {
+        return vec![];
+    }
+    let at = |q: [f64; 2]| {
+        let (x, y) = (q[0] - p.0, q[1] - p.1);
+        (x * d.0 + y * d.1, y * d.0 - x * d.1)
+    };
+    let mut cross = Vec::new();
+    let mut a = at(pts[n - 1]);
+    for q in pts {
+        let b = at(*q);
+        if (a.1 > 0.0) != (b.1 > 0.0) && (a.1 - b.1).abs() > 1e-15 {
+            cross.push(a.0 + (b.0 - a.0) * a.1 / (a.1 - b.1));
+        }
+        a = b;
+    }
+    cross.sort_by(f64::total_cmp);
+    let mut spans = Vec::new();
+    for w in cross.chunks_exact(2) {
+        let (s, e) = (w[0].max(0.0), w[1].min(len));
+        if e > s {
+            spans.push((s, e));
+        }
+    }
+    spans
+}
+
+/// Pairs each bottom interval with the top intervals that overlap it.
+/// An empty top collapses that interval to a point.
+fn pair_spans(bottom: &[(f64, f64)], top: &[(f64, f64)]) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    for &(a, b) in bottom {
+        let mut any = false;
+        for &(c, d) in top {
+            if d > a && c < b {
+                any = true;
+                out.push((a, b, c, d));
+            }
+        }
+        if !any {
+            let m = (a + b) * 0.5;
+            out.push((a, b, m, m));
+        }
     }
     out
 }
@@ -285,7 +395,7 @@ pub const STI: [u8; 3] = [44, 45, 48];
 impl Section {
     /// What lies at a distance along the cut and a height, in micrometres.
     pub fn name_at<'a>(&self, tech: &'a Tech, t: f64, z: f64) -> &'a str {
-        match self.slabs.iter().rev().find(|b| t >= b.t0 && t <= b.t1 && z >= b.z0 && z <= b.z1) {
+        match self.slabs.iter().rev().find(|b| b.contains(t, z)) {
             Some(b) => tech.find(&b.layer).map_or("", |l| &tech.layers[l].name),
             None if z < -tech.sti() => "Silicon substrate",
             None if z < 0.0 => "Trench isolation (STI)",
@@ -305,19 +415,37 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
     let x = |t: f64| m.0 + t * kx;
     let y = |z: f64| y0 - (z - lo) * kz;
     let mut v = Vec::new();
-    let mut rect = |t0: f64, t1: f64, z0: f64, z1: f64, fill, alpha, title: String| {
-        v.push(Prim::Rect { x: x(t0), y: y(z1), w: (t1 - t0) * kx, h: (z1 - z0) * kz, fill, alpha, title })
+    let mut push_rect = |t0: f64, t1: f64, z0: f64, z1: f64, fill, alpha, title: String| {
+        v.push(Prim::Rect {
+            x: x(t0),
+            y: y(z1),
+            w: (t1 - t0) * kx,
+            h: (z1 - z0) * kz,
+            fill,
+            alpha,
+            title,
+        })
     };
     let oxide = mix(o.background, OXIDE, 0.28);
     let silicon = mix(o.background, SILICON, 0.75);
     let sti = -sc.tech.sti();
-    rect(0.0, s.length, lo, sti, silicon, 1.0, "silicon substrate".into());
-    rect(0.0, s.length, sti, hi, oxide, 1.0, "dielectric".into());
-    rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
+    push_rect(0.0, s.length, lo, sti, silicon, 1.0, "silicon substrate".into());
+    push_rect(0.0, s.length, sti, hi, oxide, 1.0, "dielectric".into());
+    push_rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
     for b in &s.slabs {
         let l = &sc.tech.layers[sc.solids[b.solid].layer];
-        let t = format!("{}: {:.3} to {:.3} um, z {:.3} to {:.3} um", l.name, b.t0, b.t1, b.z0, b.z1);
-        rect(b.t0, b.t1, b.z0, b.z1, sc.tech.rgb(sc.solids[b.solid].layer), l.opacity, t);
+        let t = format!("{}: {:.3} to {:.3} um (top {:.3} to {:.3}), z {:.3} to {:.3} um", l.name, b.t0, b.t1, b.t0_top, b.t1_top, b.z0, b.z1);
+        v.push(Prim::Trap {
+            x0: x(b.t0),
+            x1: x(b.t1),
+            y0: y(b.z0),
+            x2: x(b.t1_top),
+            x3: x(b.t0_top),
+            y1: y(b.z1),
+            fill: sc.tech.rgb(sc.solids[b.solid].layer),
+            alpha: l.opacity,
+            title: t,
+        });
     }
     if o.decorations {
         let c = ink(o.background);
@@ -346,13 +474,41 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
             let ty = ty.min(last - 12.0);
             last = ty;
             let x = m.0 + w + 8.0;
-            v.push(Prim::Rect { x, y: ty - 4.0, w: 8.0, h: 8.0, fill: sc.tech.rgb(l), alpha: 1.0, title: String::new() });
-            v.push(Prim::Text { x: x + 13.0, y: ty + 4.0, s: sc.tech.layers[l].id.clone(), color: c, size: 8.0 });
+            v.push(Prim::Rect {
+                x,
+                y: ty - 4.0,
+                w: 8.0,
+                h: 8.0,
+                fill: sc.tech.rgb(l),
+                alpha: 1.0,
+                title: String::new(),
+            });
+            v.push(Prim::Text {
+                x: x + 13.0,
+                y: ty + 4.0,
+                s: sc.tech.layers[l].id.clone(),
+                color: c,
+                size: 8.0,
+            });
         }
         let um = nice(s.length * 0.2);
         let (bx, by) = (m.0 + w - um * kx, y0 + 12.0);
-        v.push(Prim::Rect { x: bx, y: by, w: um * kx, h: 3.0, fill: c, alpha: 1.0, title: String::new() });
-        v.push(Prim::Text { x: bx, y: by + 16.0, s: length_label(um), color: c, size: 8.0 });
+        v.push(Prim::Rect {
+            x: bx,
+            y: by,
+            w: um * kx,
+            h: 3.0,
+            fill: c,
+            alpha: 1.0,
+            title: String::new(),
+        });
+        v.push(Prim::Text {
+            x: bx,
+            y: by + 16.0,
+            s: length_label(um),
+            color: c,
+            size: 8.0,
+        });
     }
     (v, kz / kx)
 }
@@ -377,5 +533,183 @@ mod tests {
         let (i, o) = divide(&a, &vec![(1.0, 2.0), (3.0, 6.0)]);
         assert_eq!(i, [(1.0, 2.0), (3.0, 4.0), (5.0, 6.0)]);
         assert_eq!(o, [(0.0, 1.0), (2.0, 3.0), (6.0, 8.0)]);
+    }
+
+    use crate::gds::{Cell, Library};
+    use crate::mesh::{chunk_mesh, ROLE_TOP};
+    use crate::scene::Scene;
+    use crate::tech::{Kind, Layer, Tech};
+
+    /// Generic SOI numbers from the gdsfactory layer-stack tutorial:
+    /// https://gdsfactory.github.io/gdsfactory/notebooks/03_layer_stack/
+    /// a 220 nm film leaves a 90 nm slab after a 130 nm deep etch.
+    const FILM_UM: f64 = 0.22;
+    const SLAB_UM: f64 = 0.09;
+    const ETCH_UM: f64 = 0.13;
+
+    fn layer(id: &str, thickness: f64, gds: &str, angle: f64, etch: Option<f64>) -> Layer {
+        Layer {
+            id: id.into(),
+            name: id.into(),
+            kind: Kind::Metal,
+            thickness,
+            color: "#39bfff".into(),
+            gds: vec![gds.into()],
+            visible: true,
+            opacity: 1.0,
+            glass: None,
+            sidewall_deg: angle,
+            etch_depth_um: etch,
+        }
+    }
+
+    fn scene(layers: Vec<Layer>, rects: &[((u16, u16), i32, i32, i32, i32)]) -> Scene {
+        let mut cell = Cell { name: "TOP".into(), ..Default::default() };
+        for &(key, x0, y0, x1, y1) in rects {
+            cell.add_rect(key, x0, y0, x1, y1);
+        }
+        let lib = Library::from_cells("L", vec![cell]).unwrap();
+        let mut tech = Tech {
+            name: "rib".into(),
+            description: String::new(),
+            gate_oxide: 0.0,
+            mim_dielectric: 0.04,
+            substrate: 1.0,
+            bare_active: None,
+            translucent: false,
+            layers,
+        };
+        tech.complete();
+        tech.validate().unwrap();
+        Scene::build(&lib, tech, 0)
+    }
+
+    fn cut_layer(sc: &Scene, p: (f64, f64), q: (f64, f64), id: &str) -> Vec<Slab> {
+        cut(sc, p, q, sc.visible_mask(false), None).slabs.into_iter().filter(|b| b.layer == id).collect()
+    }
+
+    #[test]
+    fn vertical_cut_stays_a_rectangle() {
+        let sc = scene(vec![layer("met1", 0.36, "1/0", 0.0, None)], &[((1, 0), 0, 0, 1000, 2000)]);
+        let v = cut_layer(&sc, (0.0, 1000.0), (1000.0, 1000.0), "met1");
+        let b = &v[0];
+        assert!((b.t0_top - b.t0).abs() < 1e-6 && (b.t1_top - b.t1).abs() < 1e-6, "{b:?}");
+        assert!((b.z1 - b.z0 - 0.36).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sidewall_insets_the_top() {
+        // 1 µm drawn width, 130 nm step, 10° from vertical.
+        let sc = scene(vec![layer("met1", ETCH_UM, "1/0", 10.0, None)], &[((1, 0), 0, 0, 1000, 2000)]);
+        let v = cut_layer(&sc, (0.0, 1000.0), (1000.0, 1000.0), "met1");
+        let b = &v[0];
+        let run = ETCH_UM * 10.0_f64.to_radians().tan();
+        assert!((b.t1 - b.t0 - 1.0).abs() < 1e-4, "bottom {}", b.t1 - b.t0);
+        assert!((b.t1_top - b.t0_top - (1.0 - 2.0 * run)).abs() < 1e-4, "top {}", b.t1_top - b.t0_top);
+        assert!((b.z1 - b.z0 - ETCH_UM).abs() < 1e-9);
+    }
+
+    #[test]
+    fn partial_etch_keeps_a_vertical_foot() {
+        let sc = scene(vec![layer("met1", FILM_UM, "1/0", 10.0, Some(ETCH_UM))], &[((1, 0), 0, 0, 1000, 2000)]);
+        let v = cut_layer(&sc, (0.0, 1000.0), (1000.0, 1000.0), "met1");
+        assert_eq!(v.len(), 2, "{v:?}");
+        let foot = v.iter().find(|b| (b.z1 - b.z0 - SLAB_UM).abs() < 1e-6).unwrap();
+        let step = v.iter().find(|b| (b.z1 - b.z0 - ETCH_UM).abs() < 1e-6).unwrap();
+        assert!((foot.t0_top - foot.t0).abs() < 1e-6 && (foot.t1_top - foot.t1).abs() < 1e-6);
+        let run = ETCH_UM * 10.0_f64.to_radians().tan();
+        assert!((step.t1_top - step.t0_top - (1.0 - 2.0 * run)).abs() < 1e-4, "{step:?}");
+        assert!((step.z0 - foot.z1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rib_shoulders_are_a_second_layer() {
+        // 2 µm slab of the remaining 90 nm, 0.45 µm rib of the 130 nm etch, 10°.
+        let sc = scene(
+            vec![layer("met1", SLAB_UM, "1/0", 0.0, None), layer("met2", ETCH_UM, "2/0", 10.0, None)],
+            &[((1, 0), 0, 0, 2000, 1000), ((2, 0), 775, 0, 1225, 1000)],
+        );
+        let slab_v = cut_layer(&sc, (0.0, 500.0), (2000.0, 500.0), "met1");
+        let rib_v = cut_layer(&sc, (0.0, 500.0), (2000.0, 500.0), "met2");
+        let slab = &slab_v[0];
+        let rib = &rib_v[0];
+        assert!((slab.t1 - slab.t0 - 2.0).abs() < 1e-3, "{slab:?}");
+        assert!((slab.z1 - slab.z0 - SLAB_UM).abs() < 1e-9);
+        assert!(slab.t0 < rib.t0 && slab.t1 > rib.t1, "shoulders {slab:?} {rib:?}");
+        assert!((rib.z0 - slab.z1).abs() < 1e-9);
+        let run = ETCH_UM * 10.0_f64.to_radians().tan();
+        assert!((rib.t1 - rib.t0 - 0.45).abs() < 1e-3, "{rib:?}");
+        assert!((rib.t1_top - rib.t0_top - (0.45 - 2.0 * run)).abs() < 1e-3, "{rib:?}");
+    }
+
+    #[test]
+    fn oblique_cut_matches_the_offset_ring() {
+        let sc = scene(vec![layer("met1", ETCH_UM, "1/0", 10.0, None)], &[((1, 0), 0, 0, 1000, 4000)]);
+        let rise = (1000.0 * 30.0_f64.to_radians().tan()).round() as i32;
+        let v = cut_layer(&sc, (0.0, 1000.0), (1000.0, 1000.0 + rise as f64), "met1");
+        let b = &v[0];
+        let run = ETCH_UM * 10.0_f64.to_radians().tan();
+        let gap = b.t0_top - b.t0;
+        assert!(gap > run * 1.1, "oblique gap {gap} should exceed the perpendicular inset {run}");
+        let expect = run / 30.0_f64.to_radians().cos();
+        assert!((gap - expect).abs() < 1e-3, "gap {gap} expect {expect}");
+    }
+
+    #[test]
+    fn over_inset_collapses_without_inverted_triangles() {
+        // 40 nm wide and 1 µm tall at 10°: the top would cross itself if the run were not clamped.
+        let sc = scene(vec![layer("met1", 1.0, "1/0", 10.0, None)], &[((1, 0), 0, 0, 40, 2000)]);
+        let v = cut_layer(&sc, (0.0, 1000.0), (40.0, 1000.0), "met1");
+        let b = &v[0];
+        assert!(b.t1_top - b.t0_top < 0.002, "top width {}", b.t1_top - b.t0_top);
+        let mesh = chunk_mesh(&sc, sc.top, 0);
+        let run = sc.solids.iter().find(|s| sc.tech.layers[s.layer].id == "met1").unwrap().run_dbu(sc.dbu());
+        let part = &mesh.parts[0];
+        for tri in mesh.idx[part.caps.start as usize..part.caps.end as usize].chunks_exact(3) {
+            let p = |i: u32| {
+                let v = &mesh.verts[i as usize];
+                let applied = run.min(v.limit as f64);
+                [v.x as f64 + v.ix as f64 * applied, v.y as f64 + v.iy as f64 * applied]
+            };
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+            assert!(area >= -1e-3, "inverted top triangle {area}");
+            assert_eq!(mesh.verts[tri[0] as usize].role, ROLE_TOP);
+        }
+    }
+
+    #[test]
+    fn angle_and_thickness_do_not_change_the_mesh() {
+        let mut sc = scene(vec![layer("met1", ETCH_UM, "1/0", 10.0, Some(ETCH_UM))], &[((1, 0), 0, 0, 1000, 2000)]);
+        let before = chunk_mesh(&sc, sc.top, 0);
+        let snap = |m: &crate::mesh::Mesh| m.verts.iter().map(|v| (v.x.to_bits(), v.y.to_bits(), v.ix.to_bits(), v.iy.to_bits(), v.role, v.limit.to_bits())).collect::<Vec<_>>();
+        let verts = snap(&before);
+        let idx = before.idx.clone();
+        sc.tech.layers[0].sidewall_deg = 25.0;
+        sc.tech.layers[0].thickness = 0.4;
+        sc.tech.layers[0].etch_depth_um = Some(0.1);
+        sc.restack();
+        let after = chunk_mesh(&sc, sc.top, 0);
+        assert_eq!(snap(&after), verts);
+        assert_eq!(after.idx, idx);
+        let s = sc.solids.iter().find(|s| sc.tech.layers[s.layer].id == "met1").unwrap();
+        assert!((s.sidewall_deg - 25.0).abs() < 1e-9);
+        assert!((s.slope_from - (s.z1 - 0.1)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn steep_sidewall_is_rejected() {
+        let mut tech = Tech {
+            name: "bad".into(),
+            description: String::new(),
+            gate_oxide: 0.0,
+            mim_dielectric: 0.04,
+            substrate: 1.0,
+            bare_active: None,
+            translucent: false,
+            layers: vec![layer("met1", 0.2, "1/0", 80.0, None)],
+        };
+        tech.complete();
+        assert!(tech.validate().is_err());
     }
 }

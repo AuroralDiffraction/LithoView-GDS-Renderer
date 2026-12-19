@@ -91,22 +91,37 @@ struct Model {
 
 const SUBSTRATE: usize = usize::MAX;
 
-fn add_mesh(t: &mut Tris, m: &Mesh, part: usize, xf: &Xf, k: f64, z: (f64, f64)) {
+fn add_mesh(t: &mut Tris, m: &Mesh, part: usize, xf: &Xf, k: f64, solid: &crate::tech::Solid, dbu: f64, z_scale: f64) {
     let p = &m.parts[part];
     let flip = xf.det() < 0.0;
-    let s = xf.det().abs().sqrt().max(1e-12);
-    let idx = &m.idx[p.all.start as usize..p.all.end as usize];
+    let scale = xf.det().abs().sqrt().max(1e-12);
+    let end = if solid.foot_degenerate() { p.foot } else { p.all.end };
+    let idx = &m.idx[p.all.start as usize..end as usize];
+    if idx.is_empty() {
+        return;
+    }
     let lo = idx.iter().copied().min().unwrap_or(0);
     let hi = idx.iter().copied().max().map_or(0, |v| v + 1);
     let base = t.pos.len() as u32;
+    let run = solid.run_dbu(dbu);
+    let tan = solid.sidewall_deg.to_radians().tan();
     for v in &m.verts[lo as usize..hi as usize] {
-        let (x, y) = xf.apply(v.x as f64, v.y as f64);
-        t.pos.push([(x * k) as f32, (y * k) as f32, if v.top { z.1 } else { z.0 } as f32]);
+        let applied = if run > 0.0 { run.min(v.limit as f64) } else { run };
+        let (x, y) = xf.apply(v.x as f64 + v.ix as f64 * applied, v.y as f64 + v.iy as f64 * applied);
+        let z = match v.role {
+            crate::mesh::ROLE_TOP => solid.z1,
+            crate::mesh::ROLE_KNEE => solid.slope_from,
+            _ => solid.z0,
+        };
+        t.pos.push([(x * k) as f32, (y * k) as f32, (z * z_scale) as f32]);
         t.nrm.push(if v.nx == 0.0 && v.ny == 0.0 {
-            [0.0, 0.0, if v.top { 1.0 } else { -1.0 }]
+            [0.0, 0.0, if v.role == crate::mesh::ROLE_TOP { 1.0 } else { -1.0 }]
         } else {
             let (a, b) = (v.nx as f64, v.ny as f64);
-            [((xf.a * a + xf.b * b) / s) as f32, ((xf.c * a + xf.d * b) / s) as f32, 0.0]
+            let (nx, ny) = ((xf.a * a + xf.b * b) / scale, (xf.c * a + xf.d * b) / scale);
+            let nz = if v.slope_wall == 1 { tan } else { 0.0 };
+            let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+            [(nx / l) as f32, (ny / l) as f32, (nz / l) as f32]
         });
     }
     for q in idx.chunks_exact(3) {
@@ -187,10 +202,7 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
     };
     let stored = if instanced { cache.values().map(count).sum() } else { flat_tris };
     if stored > o.max_triangles || (instanced && inside.len() > 1_000_000) {
-        bail!(
-            "the model would need {stored} triangles and {} placements; export a smaller region or fewer layers",
-            inside.len()
-        );
+        bail!("the model would need {stored} triangles and {} placements; export a smaller region or fewer layers", inside.len());
     }
 
     let mut layers: Vec<Tris> = vec![Tris::default(); sc.tech.layers.len()];
@@ -207,7 +219,7 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
                     per.push((l, Tris::default()));
                     per.len() - 1
                 });
-                add_mesh(&mut per[i].1, m, pi, &Xf::ID, dbu, z(p.solid as usize));
+                add_mesh(&mut per[i].1, m, pi, &Xf::ID, dbu, &sc.solids[p.solid as usize], dbu, o.z_scale);
             }
             for (l, t) in per {
                 ids.insert((k.0, k.1, l), meshes.len());
@@ -230,7 +242,11 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
                     0.0, 0.0, 1.0, 0.0,
                     (x.tx * dbu) as f32, (x.ty * dbu) as f32, 0.0, 1.0,
                 ];
-                objects.push(Object { layer: l, mesh: ids[&(*c, *i, l)], xf: Some(m) });
+                objects.push(Object {
+                    layer: l,
+                    mesh: ids[&(*c, *i, l)],
+                    xf: Some(m),
+                });
             }
         }
     } else {
@@ -240,7 +256,7 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
                 let m = &cache[&(*c, *i)];
                 for (pi, p) in m.parts.iter().enumerate() {
                     if visible(p.solid) && sc.solids[p.solid as usize].layer == l {
-                        add_mesh(t, m, pi, &to_model.mul(xf), dbu, z(p.solid as usize));
+                        add_mesh(t, m, pi, &to_model.mul(xf), dbu, &sc.solids[p.solid as usize], dbu, o.z_scale);
                     }
                 }
             }
@@ -262,12 +278,8 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
                 let t = &mut layers[sc.solids[p.cov.solid as usize].layer];
                 let (z0, z1) = z(p.cov.solid as usize);
                 for k in p.start..p.end {
-                    let ring: Vec<_> =
-                        sc.poly(*c, k as usize).iter().map(|q| x.apply(q[0] as f64, q[1] as f64)).collect();
-                    let mut ring: Vec<Pt> = clip_ring(&ring, &r)
-                        .iter()
-                        .map(|q| [(q.0 * SUB).round() as i32, (q.1 * SUB).round() as i32])
-                        .collect();
+                    let ring: Vec<_> = sc.poly(*c, k as usize).iter().map(|q| x.apply(q[0] as f64, q[1] as f64)).collect();
+                    let mut ring: Vec<Pt> = clip_ring(&ring, &r).iter().map(|q| [(q.0 * SUB).round() as i32, (q.1 * SUB).round() as i32]).collect();
                     ring.dedup();
                     if ring.len() < 3 {
                         continue;
@@ -280,7 +292,13 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
                         ring.reverse();
                     }
                     let (pts, tris) = tri.run(&ring);
-                    prism(t, &ring, pts, tris, dbu / SUB, (z0, z1));
+                    let solid = &sc.solids[p.cov.solid as usize];
+                    let unit = dbu / SUB;
+                    let insets = crate::mesh::corner_insets(&ring);
+                    let limit = crate::mesh::collapse_limit(&ring, &insets) as f64;
+                    let run = solid.run_um() / unit;
+                    let run = if run > 0.0 { run.min(limit) } else { run };
+                    prism(t, &ring, pts, tris, &insets, unit, z0, solid.slope_from * o.z_scale, z1, run, solid.sidewall_deg.to_radians().tan());
                 }
             }
         }
@@ -294,43 +312,65 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
     if o.substrate {
         let r = to_model.rect(&region);
         let (lo, _) = sc.z_range(o.mask);
-        let ring = [
-            [r.x0 as i32, r.y0 as i32],
-            [r.x1 as i32, r.y0 as i32],
-            [r.x1 as i32, r.y1 as i32],
-            [r.x0 as i32, r.y1 as i32],
-        ];
+        let ring = [[r.x0 as i32, r.y0 as i32], [r.x1 as i32, r.y0 as i32], [r.x1 as i32, r.y1 as i32], [r.x0 as i32, r.y1 as i32]];
         let mut t = Tris::default();
-        prism(&mut t, &ring, &ring, &[0, 1, 2, 0, 2, 3], dbu, (lo * o.z_scale, -sc.tech.sti() * o.z_scale));
-        objects.push(Object { layer: SUBSTRATE, mesh: meshes.len(), xf: None });
+        let flat = [[0.0; 2]; 4];
+        prism(&mut t, &ring, &ring, &[0, 1, 2, 0, 2, 3], &flat, dbu, lo * o.z_scale, lo * o.z_scale, -sc.tech.sti() * o.z_scale, 0.0, 0.0);
+        objects.push(Object {
+            layer: SUBSTRATE,
+            mesh: meshes.len(),
+            xf: None,
+        });
         meshes.push(t);
     }
     if objects.iter().all(|o| o.layer == SUBSTRATE) {
         bail!("nothing to export: no visible 3D layer has geometry in this region");
     }
     let triangles = meshes.iter().map(|m| m.idx.len() / 3).sum();
-    Ok(Model { meshes, objects, origin: (origin.0 * dbu, origin.1 * dbu), instanced, triangles })
+    Ok(Model {
+        meshes,
+        objects,
+        origin: (origin.0 * dbu, origin.1 * dbu),
+        instanced,
+        triangles,
+    })
 }
 
-fn prism(t: &mut Tris, ring: &[Pt], pts: &[Pt], tris: &[u32], k: f64, z: (f64, f64)) {
-    let p = |q: &Pt, z: f64| [(q[0] as f64 * k) as f32, (q[1] as f64 * k) as f32, z as f32];
-    for (h, n) in [(z.1, 1.0), (z.0, -1.0)] {
+fn prism(t: &mut Tris, ring: &[Pt], pts: &[Pt], tris: &[u32], insets: &[[f32; 2]], k: f64, z0: f64, knee: f64, z1: f64, run: f64, tan: f64) {
+    let inset_of = |q: &Pt| crate::mesh::point_inset(ring, insets, *q);
+    let p = |q: &Pt, z: f64, inset: [f32; 2]| [(q[0] as f64 * k + inset[0] as f64 * run * k) as f32, (q[1] as f64 * k + inset[1] as f64 * run * k) as f32, z as f32];
+    let mut cap = |z: f64, n: f32, top: bool| {
         let b = t.pos.len() as u32;
-        t.pos.extend(pts.iter().map(|q| p(q, h)));
+        t.pos.extend(pts.iter().map(|q| p(q, z, if top { inset_of(q) } else { [0.0; 2] })));
         t.nrm.extend(pts.iter().map(|_| [0.0, 0.0, n]));
         for q in tris.chunks_exact(3) {
             let q = if n > 0.0 { [q[0], q[1], q[2]] } else { [q[0], q[2], q[1]] };
             t.idx.extend(q.map(|i| b + i));
         }
-    }
+    };
+    cap(z1, 1.0, true);
+    cap(z0, -1.0, false);
+    let foot = knee > z0 + 1e-9;
     for i in 0..ring.len() {
         let (a, c) = (&ring[i], &ring[(i + 1) % ring.len()]);
         let (dx, dy) = (c[0] as f32 - a[0] as f32, c[1] as f32 - a[1] as f32);
         let l = dx.hypot(dy).max(1e-9);
-        let b = t.pos.len() as u32;
-        t.pos.extend([p(a, z.0), p(c, z.0), p(c, z.1), p(a, z.1)]);
-        t.nrm.extend([[dy / l, -dx / l, 0.0]; 4]);
-        t.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+        let (nx, ny) = (dy / l, -dx / l);
+        let nz = tan as f32;
+        let ln = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        let slope_n = [nx / ln, ny / ln, nz / ln];
+        let mut wall = |z_lo: f64, z_hi: f64, top_inset: bool, n: [f32; 3]| {
+            let b = t.pos.len() as u32;
+            let ia = if top_inset { inset_of(a) } else { [0.0; 2] };
+            let ic = if top_inset { inset_of(c) } else { [0.0; 2] };
+            t.pos.extend([p(a, z_lo, [0.0; 2]), p(c, z_lo, [0.0; 2]), p(c, z_hi, ic), p(a, z_hi, ia)]);
+            t.nrm.extend([n; 4]);
+            t.idx.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
+        };
+        wall(if foot { knee } else { z0 }, z1, true, slope_n);
+        if foot {
+            wall(z0, knee, false, [nx, ny, 0.0]);
+        }
     }
 }
 
@@ -537,9 +577,7 @@ mod tests {
     #[test]
     fn clipping() {
         let r = Rect::new(0.0, 0.0, 10.0, 10.0);
-        let a = |v: &[(f64, f64)]| {
-            (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()])).map(|(p, q)| p.0 * q.1 - q.0 * p.1).sum::<f64>() / 2.0
-        };
+        let a = |v: &[(f64, f64)]| (0..v.len()).map(|i| (v[i], v[(i + 1) % v.len()])).map(|(p, q)| p.0 * q.1 - q.0 * p.1).sum::<f64>() / 2.0;
         assert_eq!(a(&clip_ring(&[(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)], &r)), 25.0);
         assert!(clip_ring(&[(20.0, 20.0), (30.0, 20.0), (30.0, 30.0)], &r).is_empty());
     }
