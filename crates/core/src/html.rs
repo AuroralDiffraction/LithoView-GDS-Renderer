@@ -151,7 +151,9 @@ fn palettes(sc: &Scene) -> serde_json::Value {
         .map(|(slug, title)| {
             let c = crate::palette::colors(&sc.tech, slug).unwrap_or_default();
             let colors: Vec<&str> = base.iter().enumerate().map(|(i, b)| c.get(i).and_then(|c| c.as_deref()).unwrap_or(b)).collect();
-            serde_json::json!({ "name": title, "colors": colors })
+            // The page cannot know the PDK's own colours if a palette was applied on export.
+            let name = if *slug == "pdk" { "As exported" } else { title };
+            serde_json::json!({ "name": name, "colors": colors })
         })
         .collect();
     serde_json::Value::Array(list)
