@@ -244,12 +244,19 @@ async function start() {
   const q = (axis, deg) => new THREE.Quaternion().setFromAxisAngle(axis, deg * Math.PI / 180);
   const X = new THREE.Vector3(1, 0, 0), Y = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
   const pose = (spin, tilt, turn) => q(Y, turn).multiply(q(X, tilt)).multiply(q(Z, spin));
-  const views = { hero: pose(meta.view.spin, meta.view.tilt, meta.view.turn), front: pose(0, 0, 0), back: pose(0, 0, 180) };
-  die.quaternion.copy(views.hero);
-  let target = null; // quaternion being eased to
-  const go = v => { target = views[v].clone(); spinning(false); };
+  // The die turns freely about the vertical and tilts only a little from its view.
+  const TILT = 15; // degrees either way
+  const views = { hero: [meta.view.spin, meta.view.tilt, meta.view.turn], front: [0, 0, 0], back: [0, 0, 180] };
+  let [pSpin, pTilt, pTurn] = views.hero, tilt0 = pTilt;
+  let target = null; // [spin, tilt, turn] being eased to
+  const go = v => {
+    const [s, t, u] = views[v];
+    // The nearest way round.
+    target = [s, t, pTurn + ((((u - pTurn) % 360) + 540) % 360 - 180)];
+    tilt0 = t; vel = 0; spinning(false);
+  };
 
-  let spin = false, vel = [0, 0];
+  let spin = false, vel = 0; // turning speed, degrees per second
   const spinning = on => { spin = on; $('spin').setAttribute('aria-pressed', on); };
   $('hero').onclick = () => go('hero');
   $('front').onclick = () => go('front');
@@ -266,18 +273,26 @@ async function start() {
   };
   addEventListener('keydown', e => { if (e.code === 'Space') { e.preventDefault(); spinning(!spin); } });
 
-  // Dragging turns the die about the screen axes, with a little inertia.
+  // Dragging sideways turns the die about the vertical; let go while moving and it keeps
+  // spinning, slowing down over a few turns. Dragging up and down tilts it a little.
   const el = renderer.domElement;
-  let last = null;
-  el.addEventListener('pointerdown', e => { last = [e.clientX, e.clientY]; el.setPointerCapture(e.pointerId); el.classList.add('drag'); target = null; vel = [0, 0]; });
+  let last = null, lastT = 0;
+  el.addEventListener('pointerdown', e => { last = [e.clientX, e.clientY]; lastT = performance.now(); el.setPointerCapture(e.pointerId); el.classList.add('drag'); target = null; vel = 0; spinning(false); });
   el.addEventListener('pointermove', e => {
     if (!last) return;
+    const now = performance.now(), dt = Math.max(now - lastT, 1) / 1000;
     const d = [e.clientX - last[0], e.clientY - last[1]];
-    last = [e.clientX, e.clientY];
-    die.quaternion.premultiply(q(Y, d[0] * 0.35)).premultiply(q(X, d[1] * 0.35));
-    vel = [d[0] * 0.12, d[1] * 0.12];
+    last = [e.clientX, e.clientY]; lastT = now;
+    pTurn += d[0] * 0.4;
+    pTilt = Math.min(tilt0 + TILT, Math.max(tilt0 - TILT, pTilt + d[1] * 0.25));
+    vel = vel * 0.6 + (d[0] * 0.4 / dt) * 0.4;
   });
-  const up = () => { last = null; el.classList.remove('drag'); };
+  const up = () => {
+    // Held still before letting go: no spin.
+    if (performance.now() - lastT > 80) vel = 0;
+    vel = Math.max(-1500, Math.min(1500, vel));
+    last = null; el.classList.remove('drag');
+  };
   el.addEventListener('pointerup', up);
   el.addEventListener('pointercancel', up);
   el.addEventListener('dblclick', () => { go('hero'); zoom = meta.view.zoom || 1; });
@@ -298,13 +313,20 @@ async function start() {
   $('ui').hidden = false;
   $('hint').hidden = false;
   const inv = new THREE.Matrix3();
+  let then = performance.now();
   const frame = () => {
-    if (spin) die.quaternion.premultiply(q(Y, 0.6));
-    else if (target) { die.quaternion.slerp(target, 0.12); if (die.quaternion.angleTo(target) < 1e-3) target = null; }
-    else if (!last && (Math.abs(vel[0]) + Math.abs(vel[1]) > 0.01)) {
-      vel = [vel[0] * 0.9, vel[1] * 0.9];
-      die.quaternion.premultiply(q(Y, vel[0])).premultiply(q(X, vel[1]));
+    const now = performance.now(), dt = Math.min((now - then) / 1000, 0.05);
+    then = now;
+    if (spin) pTurn += 36 * dt;
+    else if (target) {
+      const k = 1 - Math.exp(-dt * 8);
+      pSpin += (target[0] - pSpin) * k; pTilt += (target[1] - pTilt) * k; pTurn += (target[2] - pTurn) * k;
+      if (Math.abs(target[0] - pSpin) + Math.abs(target[1] - pTilt) + Math.abs(target[2] - pTurn) < 0.01) { [pSpin, pTilt, pTurn] = target; target = null; }
+    } else if (!last && Math.abs(vel) > 2) {
+      pTurn += vel * dt;
+      vel *= Math.exp(-dt * 0.55); // light damping: a flick spins a few turns
     }
+    die.quaternion.copy(pose(pSpin, pTilt, pTurn));
     camera.position.set(0, 0, radius / Math.sin(14 * Math.PI / 180) * 1.02 / zoom);
     camera.lookAt(0, 0, 0);
     die.updateMatrixWorld();

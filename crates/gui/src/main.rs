@@ -118,11 +118,20 @@ enum Done {
 }
 
 /// Realistic die shot mode of the 3D pane: material maps and the current pose.
+/// How far the realistic view tilts either way of its view, degrees.
+const REAL_TILT: f64 = 15.0;
+
 struct Real {
     shot: std::sync::Arc<litho_core::shot::Shot>,
     lut: std::sync::Arc<litho_core::shot::Lut>,
-    /// Object to camera rotation.
-    rot: glam::DMat3,
+    /// Pose, degrees: the die turns freely about the vertical (`turn`) and tilts only
+    /// `REAL_TILT` either way of `tilt0`, the tilt of the chosen view.
+    spin: f64,
+    tilt: f64,
+    tilt0: f64,
+    turn: f64,
+    /// Turning speed, degrees per second, after a flick.
+    vel: f64,
     zoom: f64,
     vivid: f64,
     turning: bool,
@@ -140,7 +149,11 @@ impl Real {
         Real {
             shot: shot.into(),
             lut: lut.into(),
-            rot: litho_core::shot::rotation(&o),
+            spin: o.spin,
+            tilt: o.tilt,
+            tilt0: o.tilt,
+            turn: o.turn,
+            vel: 0.0,
             zoom: 1.0,
             vivid: o.vivid,
             turning: false,
@@ -150,8 +163,11 @@ impl Real {
         }
     }
     fn pose(&mut self, spin: f64, tilt: f64, turn: f64) {
-        let o = litho_core::shot::ShotOpts { spin, tilt, turn, ..Default::default() };
-        self.rot = litho_core::shot::rotation(&o);
+        (self.spin, self.tilt, self.tilt0, self.turn, self.vel) = (spin, tilt, tilt, turn, 0.0);
+    }
+    fn rot(&self) -> glam::DMat3 {
+        let o = litho_core::shot::ShotOpts { spin: self.spin, tilt: self.tilt, turn: self.turn, ..Default::default() };
+        litho_core::shot::rotation(&o)
     }
 }
 
@@ -444,7 +460,7 @@ impl App {
             return;
         };
         let sc = sc.clone();
-        let pose = d.real.as_ref().map(|r| (r.shot.clone(), r.lut.clone(), r.rot, r.zoom, r.vivid));
+        let pose = d.real.as_ref().map(|r| (r.shot.clone(), r.lut.clone(), r.rot(), r.zoom, r.vivid));
         self.status = format!("Writing {} ...", path.display());
         self.run(ctx, move || {
             let go = || -> anyhow::Result<String> {
@@ -1526,11 +1542,31 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
     }
     let r = d.real.as_mut().unwrap();
     let mut moving = false;
+    let dt = ui.input(|i| i.stable_dt.clamp(1e-3, 0.05)) as f64;
+    // Sideways turns the die about the vertical, up and down tilts it a little; let go
+    // while moving and it keeps spinning, slowing over a few turns.
+    if resp.drag_started() {
+        r.vel = 0.0;
+        r.turning = false;
+    }
     if resp.dragged() {
         let v = resp.drag_delta();
-        let k = 0.45f64.to_radians();
-        r.rot = glam::DMat3::from_rotation_x(v.y as f64 * k) * glam::DMat3::from_rotation_y(v.x as f64 * k) * r.rot;
+        r.turn += v.x as f64 * 0.45;
+        r.tilt = (r.tilt + v.y as f64 * 0.3).clamp(r.tilt0 - REAL_TILT, r.tilt0 + REAL_TILT);
+        r.vel = r.vel * 0.6 + v.x as f64 * 0.45 / dt * 0.4;
         moving = true;
+    } else if r.vel.abs() > 2.0 {
+        r.turn += r.vel * dt;
+        r.vel *= (-dt * 0.55).exp();
+        moving = true;
+        ui.ctx().request_repaint();
+    }
+    if resp.drag_stopped() {
+        // Held still before letting go: no spin.
+        if resp.drag_delta().length() < 0.5 && r.vel.abs() < 30.0 {
+            r.vel = 0.0;
+        }
+        r.vel = r.vel.clamp(-1500.0, 1500.0);
     }
     if resp.hovered() {
         let s = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1545,8 +1581,7 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
         r.zoom = 1.0;
     }
     if r.turning {
-        let dt = ui.input(|i| i.stable_dt.min(0.05)) as f64;
-        r.rot = glam::DMat3::from_rotation_y(dt * 0.9) * r.rot;
+        r.turn += dt * 36.0;
         moving = true;
         ui.ctx().request_repaint();
     }
@@ -1555,10 +1590,11 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
     // Coarse while moving; full size with smoothing once still.
     let full = !moving && !resp.dragged();
     let scale = if full { 1 } else { 2 };
-    let key = format!("{:?} {} {} {} {} {}", r.rot.to_cols_array(), r.zoom, r.vivid, w, h, scale);
+    let rot = r.rot();
+    let key = format!("{:?} {} {} {} {} {}", rot.to_cols_array(), r.zoom, r.vivid, w, h, scale);
     if key != r.key || (full && !r.full) || r.tex.is_none() {
         let o = ShotOpts { width: (w / scale).max(16), height: (h / scale).max(16), aa: if full { 2 } else { 1 }, zoom: r.zoom, vivid: r.vivid, ..Default::default() };
-        let img = render_rot(&r.shot, &r.lut, &o, r.rot);
+        let img = render_rot(&r.shot, &r.lut, &o, rot);
         let ci = egui::ColorImage::from_rgb([img.w, img.h], img.px.as_flattened());
         match &mut r.tex {
             Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
