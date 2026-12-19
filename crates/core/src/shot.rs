@@ -61,7 +61,7 @@ pub struct Reflector {
 /// and olive, then copper; poly red-brown; silicon dark green.
 pub const METAL_TINTS: [[f64; 3]; 6] = [[1.0, 0.86, 0.6], [0.5, 0.58, 0.95], [0.42, 0.8, 0.72], [0.88, 0.56, 0.82], [0.8, 0.74, 0.42], [0.72, 0.52, 0.42]];
 pub const POLY_TINT: [f64; 3] = [0.78, 0.4, 0.34];
-pub const SILICON_TINT: [f64; 3] = [0.12, 0.24, 0.19];
+pub const SILICON_TINT: [f64; 3] = [0.025, 0.055, 0.048];
 /// How much of a layer's colour is its die-shot hue rather than its film colour.
 pub const TINT: f64 = 0.6;
 
@@ -489,9 +489,16 @@ pub fn thickness_noise(x: f64, y: f64) -> f64 {
 }
 pub const NOISE_UM: f64 = 0.035;
 /// Soft light on the face-on film colours, mirror strength of metal, and rainbow strength.
-pub const BASE_LIGHT: f64 = 0.55;
-pub const SHEEN: f64 = 0.55;
-pub const RAINBOW: f64 = 1.0;
+pub const BASE_LIGHT: f64 = 0.3;
+pub const SHEEN: f64 = 1.0;
+/// Sharp and broad (matte) reflections of the glossy non-metal surface.
+pub const GLOSS: f64 = 1.6;
+pub const MATTE: f64 = 0.05;
+/// Size of the lights in sharp reflections, relative to their size elsewhere.
+pub const HIGHLIGHT: f64 = 0.3;
+/// Soft sheen of metal.
+pub const SATIN: f64 = 0.6;
+pub const RAINBOW: f64 = 0.75;
 /// Range of grating pitches, um.
 pub const PITCH: [f64; 2] = [0.8, 8.0];
 
@@ -527,7 +534,7 @@ struct Light {
 fn lights() -> [Light; 5] {
     [
         // Large overhead softbox: what a tilted die mirrors.
-        Light { dir: DVec3::new(0.0, 0.9, -0.42).normalize(), radius: 0.5, color: [0.3, 0.3, 0.32] },
+        Light { dir: DVec3::new(0.0, 0.9, -0.42).normalize(), radius: 0.32, color: [0.22, 0.22, 0.24] },
         // Key softbox upper left, warm.
         Light { dir: DVec3::new(-0.45, 0.6, 0.66).normalize(), radius: 0.34, color: [0.6, 0.58, 0.55] },
         // Fill right, cool.
@@ -541,11 +548,15 @@ fn lights() -> [Light; 5] {
 
 /// Radiance arriving from direction `d` (camera space), blurred by `rough` (rad).
 fn env(d: DVec3, rough: f64, ls: &[Light]) -> [f64; 3] {
+    env_sized(d, rough, 1.0, ls)
+}
+/// The same with each light `size` times as wide, keeping its total light.
+fn env_sized(d: DVec3, rough: f64, size: f64, ls: &[Light]) -> [f64; 3] {
     let up = d.y * 0.5 + 0.5;
     let mut c = [0.03 + 0.05 * up, 0.035 + 0.055 * up, 0.05 + 0.08 * up];
     for l in ls {
         let ang = d.dot(l.dir).clamp(-1.0, 1.0).acos();
-        let r = l.radius + rough;
+        let r = l.radius * size + rough;
         let t = smooth(r * 1.25, r * 0.6, ang) * (l.radius / r).powi(2);
         for k in 0..3 {
             c[k] += l.color[k] * t;
@@ -824,49 +835,71 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
     let si: f64 = 1.0 - vis[..nl].iter().sum::<f64>();
     let off = cmp + thickness_noise(fx, fy);
 
-    // Two looks, as in an enhanced die shot. Every area shows its film colour as seen face
-    // on, steady and lit softly, whatever the angle. Only metal, the strong reflector, also
-    // mirrors the lights, with a colour that shifts with the angle, and carries rainbows.
-    // The base colour is the layer's die-shot hue, shaded by its film colour, so thickness
-    // changes still show as clouds of colour.
+    // Two materials, as in an enhanced die shot.
+    // - Metal looks bare: a bright mirror in its layer's hue, nothing misty over it.
+    // - Everything else (poly, silicon) is a dark glossy surface: its die-shot colour lit
+    //   dimly, a sharp mirror of the lights, a faint broad matte sheen, and a slight rainbow
+    //   from the films that changes with the angle.
+    // The dark colour follows the film colour face on, so thickness clouds still show.
     let shade = |f: [f64; 3], tint: [f64; 3]| {
         let f = saturate(f, vivid);
         let l = 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
         [0, 1, 2].map(|k| f[k] * (1.0 - TINT) + tint[k] * (0.2 + 1.3 * l) * TINT)
     };
-    let mut base = [0.0; 3];
-    let mut sheen = [0.0; 3];
+    let mut dark = [0.0; 3];
+    let mut metal_rgb = [0.0; 3];
+    let mut metal = 0.0;
     for c in 0..nl {
         if vis[c] > 0.0 {
-            let f0 = shade(lut.get(c, 1.0, off), shot.layers[c].tint);
-            for k in 0..3 {
-                base[k] += vis[c] * f0[k];
-            }
+            let t = shot.layers[c].tint;
             if shot.layers[c].metal {
-                let f = lut.get(c, cos_v, off);
+                metal += vis[c];
+                // Reflectance of the bare metal, tinted by its hue and a little by the film.
+                let f = saturate(lut.get(c, cos_v, off), vivid);
+                let l = (0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]).max(1e-6);
                 for k in 0..3 {
-                    sheen[k] += vis[c] * f[k];
+                    metal_rgb[k] += vis[c] * (0.45 + 0.5 * t[k]) * (0.85 + 0.15 * f[k] / l);
+                }
+            } else {
+                let f0 = shade(lut.get(c, 1.0, off), t);
+                for k in 0..3 {
+                    dark[k] += vis[c] * f0[k];
                 }
             }
         }
     }
-    let f = shade(lut.get(nl, 1.0, off), SILICON_TINT);
+    // Silicon is dark: its hue, only brightened a little by the film.
+    let f = saturate(lut.get(nl, 1.0, off), vivid);
+    let l = 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
     for k in 0..3 {
-        base[k] += si.max(0.0) * f[k];
+        dark[k] += si.max(0.0) * SILICON_TINT[k] * (0.5 + 2.0 * l);
     }
-    let sheen = saturate(sheen, vivid);
+    let rest = (1.0 - metal).max(0.0);
+    // The slight rainbow of the glossy surface: the silicon's film colour at this angle,
+    // normalised to its brightness.
+    let iris = {
+        let f = saturate(lut.get(nl, cos_v, off), vivid * 1.4);
+        let l = (0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2]).max(1e-6);
+        f.map(|v| v / l)
+    };
 
     // Line edges scatter light: slightly darker, and they dull the mirror.
     let scatter = 1.0 - (-0.7 * edge).exp();
-    let mirror = env(refl, 0.06 + 0.1 * scatter, ls);
+    // Crisp, smaller highlights: glossy surfaces show the lights as shapes on a dark ground.
+    let sharp = env_sized(refl, 0.02 + 0.08 * scatter, HIGHLIGHT, ls);
+    let broad = env(refl, 0.6, ls);
+    // Polished metal always catches some light: a soft sheen around the highlights.
+    let satin = env(refl, 0.35, ls);
     let mut lambert = 0.0;
     for l in ls {
         lambert += nc.dot(l.dir).max(0.0) * (l.color[0] + l.color[1] + l.color[2]) / 3.0;
     }
-    let soft = (BASE_LIGHT + 0.08 * lambert) * (1.0 - 0.25 * scatter);
+    let soft = (BASE_LIGHT + 0.06 * lambert) * (1.0 - 0.25 * scatter);
+    let fresnel = 0.04 + 0.45 * (1.0 - cos_v).powi(5);
     let mut c = [0.0; 3];
     for k in 0..3 {
-        c[k] = base[k] * soft + sheen[k] * mirror[k] * SHEEN * (1.0 - 0.6 * scatter);
+        let gloss = (sharp[k] * fresnel * GLOSS + broad[k] * MATTE) * iris[k];
+        c[k] = dark[k] * soft + rest * gloss + metal_rgb[k] * (sharp[k] * SHEEN + satin[k] * SATIN + 0.1 * soft) * (1.0 - 0.5 * scatter);
     }
     let diffuse = soft;
     // Pad openings: bare aluminium, slightly rough, no film.
@@ -1031,7 +1064,7 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "tints": shot.layers.iter().map(|l| l.tint).collect::<Vec<_>>(),
         "metal": shot.layers.iter().map(|l| l.metal).collect::<Vec<_>>(),
         "siliconTint": SILICON_TINT,
-        "look": {"base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT},
+        "look": {"base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT, "gloss": GLOSS, "matte": MATTE, "highlight": HIGHLIGHT, "satin": SATIN},
         "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2]]).collect::<Vec<_>>(),
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),

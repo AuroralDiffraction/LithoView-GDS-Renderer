@@ -47,19 +47,22 @@ uniform int uLayers; uniform vec2 uLutN; uniform float uOffset, uNoise, uVivid;
 uniform vec2 uSize; uniform float uThick; uniform mat3 uInv;
 uniform vec3 uLDir[5]; uniform float uLRad[5]; uniform vec3 uLCol[5];
 uniform vec3 uTint[12]; uniform float uMetal[12]; uniform vec3 uSiTint; uniform vec4 uLook; // base, sheen, rainbow, tint
+uniform vec3 uGloss; // gloss, matte, highlight size
+uniform float uSatin;
 varying vec3 vObj; varying vec3 vWorld; varying vec3 vNW; varying vec3 vNO;
 
 float sm(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
-vec3 env(vec3 d, float rough) {
+vec3 envSized(vec3 d, float rough, float size) {
   float up = d.y * 0.5 + 0.5;
   vec3 c = vec3(0.03 + 0.05 * up, 0.035 + 0.055 * up, 0.05 + 0.08 * up);
   for (int i = 0; i < 5; i++) {
     float ang = acos(clamp(dot(d, uLDir[i]), -1.0, 1.0));
-    float r = uLRad[i] + rough;
+    float r = uLRad[i] * size + rough;
     c += uLCol[i] * sm(r * 1.25, r * 0.6, ang) * pow(uLRad[i] / r, 2.0);
   }
   return c;
 }
+vec3 env(vec3 d, float rough) { return envSized(d, rough, 1.0); }
 float hash2(int x, int y) {
   uint h = uint(x) * 0x8da6b343u ^ uint(y) * 0xd8163841u;
   h = (h ^ (h >> 16)) * 0x7feb352du;
@@ -115,25 +118,38 @@ vec3 top(vec3 N, vec3 V, vec3 R, float cosv) {
   vec4 pc = texture2D(uPitch, f);
   float edge = a.r * 255.0 / 127.0, pad = a.g, gx = a.b, gy = a.a;
   float off = (floor(pc.b * 255.0 + 0.5) - 128.0) / 127.0 * uOffset + tnoise(f);
-  // As shot.rs: every area its face-on die-shot colour, lit softly; metal also mirrors the
-  // lights with an angle-dependent colour and carries the rainbows.
+  // As shot.rs: bare, shiny metal in its hue; everything else dark and glossy with a
+  // slight rainbow and a faint matte sheen.
   vec4 v0 = texture2D(uVis0, f), v1 = texture2D(uVis1, f), v2 = texture2D(uVis2, f);
-  vec3 base = vec3(0.0), sheen = vec3(0.0); float used = 0.0;
+  vec3 dark = vec3(0.0), metalRgb = vec3(0.0); float used = 0.0, metal = 0.0;
   for (int i = 0; i < 12; i++) {
     if (i >= uLayers) break;
     float s = i < 4 ? v0[i] : i < 8 ? v1[i - 4] : v2[i - 8];
     if (s > 0.0) {
-      base += s * shade(lut(i, 1.0, off), uTint[i]);
-      if (uMetal[i] > 0.5) sheen += s * lut(i, cosv, off);
+      if (uMetal[i] > 0.5) {
+        vec3 fm = saturate3(lut(i, cosv, off));
+        float lm = max(dot(fm, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+        metalRgb += s * (0.45 + 0.5 * uTint[i]) * (0.85 + 0.15 * fm / lm);
+        metal += s;
+      } else dark += s * shade(lut(i, 1.0, off), uTint[i]);
       used += s;
     }
   }
-  base += max(1.0 - used, 0.0) * shade(lut(uLayers, 1.0, off), uSiTint);
-  sheen = saturate3(sheen);
+  vec3 fs = saturate3(lut(uLayers, 1.0, off));
+  dark += max(1.0 - used, 0.0) * uSiTint * (0.5 + 2.0 * dot(fs, vec3(0.2126, 0.7152, 0.0722)));
+  float rest = max(1.0 - metal, 0.0);
+  vec3 fi = lut(uLayers, cosv, off);
+  float li = dot(fi, vec3(0.2126, 0.7152, 0.0722));
+  fi = max(li + (fi - li) * uVivid * 1.4, 0.0);
+  vec3 iris = fi / max(dot(fi, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
   float scatter = 1.0 - exp(-0.7 * edge);
-  vec3 mirror = env(R, 0.06 + 0.1 * scatter);
-  float diffuse = (uLook.x + 0.08 * diffuseOf(N)) * (1.0 - 0.25 * scatter);
-  vec3 c = base * diffuse + sheen * mirror * uLook.y * (1.0 - 0.6 * scatter);
+  vec3 sharp = envSized(R, 0.02 + 0.08 * scatter, uGloss.z);
+  vec3 broad = env(R, 0.6);
+  float diffuse = (uLook.x + 0.06 * diffuseOf(N)) * (1.0 - 0.25 * scatter);
+  float fresnel = 0.04 + 0.45 * pow(1.0 - cosv, 5.0);
+  vec3 gloss = (sharp * fresnel * uGloss.x + broad * uGloss.y) * iris;
+  vec3 satin = env(R, 0.35);
+  vec3 c = dark * diffuse + rest * gloss + metalRgb * (sharp * uLook.y + satin * uSatin + 0.1 * diffuse) * (1.0 - 0.5 * scatter);
   if (pad > 0.0) c = c * (1.0 - pad) + pad * (0.82 * env(R, 0.18) + 0.24 * diffuse);
   float rainbow = uLook.z;
   if (gx > 0.01 || gy > 0.01) {
@@ -205,6 +221,8 @@ async function start() {
       uMetal: { value: Array.from({ length: 12 }, (_, i) => meta.metal[i] ? 1 : 0) },
       uSiTint: { value: new THREE.Vector3(...meta.siliconTint) },
       uLook: { value: new THREE.Vector4(meta.look.base, meta.look.sheen, meta.look.rainbow, meta.look.tint) },
+      uGloss: { value: new THREE.Vector3(meta.look.gloss, meta.look.matte, meta.look.highlight) },
+      uSatin: { value: meta.look.satin },
     },
   });
   const geo = new THREE.BoxGeometry(W, H, T);
