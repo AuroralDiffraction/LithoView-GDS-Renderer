@@ -115,7 +115,7 @@ pub fn build(sc: &Scene, title: &str, z_scale: f64) -> Result<Vec<u8>> {
     };
     let meta = serde_json::json!({
         "title": title, "cell": sc.lib.cells[sc.top].name, "dbu": sc.dbu(), "top": id[sc.top], "cells": order.len(),
-        "tech": sc.tech, "zScale": z_scale, "explode": sc.explode,
+        "tech": sc.tech, "zScale": z_scale, "explode": sc.explode, "palettes": palettes(sc),
         "flat": drawn(&sc.lib)[sc.top],
     });
     let safe = |s: String| s.replace("</", "<\\/").replace("<!--", "<\\!--");
@@ -140,4 +140,19 @@ pub fn build(sc: &Scene, title: &str, z_scale: f64) -> Result<Vec<u8>> {
     }
     out.push_str(rest);
     Ok(out.into_bytes())
+}
+
+/// Every colour palette, resolved to one colour per layer, for the viewer's menu. The first
+/// entry is the colours as exported.
+fn palettes(sc: &Scene) -> serde_json::Value {
+    let base: Vec<&str> = sc.tech.layers.iter().map(|l| l.color.as_str()).collect();
+    let list: Vec<serde_json::Value> = crate::palette::PALETTES
+        .iter()
+        .map(|(slug, title)| {
+            let c = crate::palette::colors(&sc.tech, slug).unwrap_or_default();
+            let colors: Vec<&str> = base.iter().enumerate().map(|(i, b)| c.get(i).and_then(|c| c.as_deref()).unwrap_or(b)).collect();
+            serde_json::json!({ "name": title, "colors": colors })
+        })
+        .collect();
+    serde_json::Value::Array(list)
 }

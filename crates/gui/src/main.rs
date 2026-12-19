@@ -118,6 +118,9 @@ enum Done {
 }
 
 struct Doc {
+    /// Colour palette in use, by its short name, and the stack's own colours to go back to.
+    palette: &'static str,
+    pdk_colors: Vec<String>,
     s: Session,
     /// Top view: centre in dbu and scale in pixels per dbu.
     center: (f64, f64),
@@ -225,6 +228,8 @@ impl Doc {
         };
         let cam = cpu3d::default_camera(&s.scene, s.scene.visible_mask(false), None, 30.0, 35.0, 1.0, 1.4);
         Doc {
+            palette: "pdk",
+            pdk_colors: s.scene.tech.layers.iter().map(|l| l.color.clone()).collect(),
             center: e.center(),
             scale: 1.0,
             cam,
@@ -486,6 +491,7 @@ impl App {
                     }
                 });
                 ui.menu_button("Process", |ui| self.process_menu(ui, &ctx));
+                ui.menu_button("Colours", |ui| self.palette_menu(ui));
                 self.cell_menu(ui);
             });
             ui.separator();
@@ -521,6 +527,30 @@ impl App {
                 ui.add(egui::Slider::new(&mut d.cam.z_scale, 1.0..=50.0).logarithmic(true).text("Z").custom_formatter(|v, _| format!("×{v:.1}")));
             }
         });
+    }
+
+    /// Colour palettes for the main layers. "PDK default" restores the stack's own colours.
+    fn palette_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = &mut self.doc else { return };
+        for (slug, title) in litho_core::palette::PALETTES {
+            if ui.selectable_label(d.palette == slug, title).clicked() {
+                let t = &mut d.s.scene.tech;
+                // After a layer map or another stack, the layers are different ones.
+                if d.pdk_colors.len() != t.layers.len() {
+                    d.pdk_colors = t.layers.iter().map(|l| l.color.clone()).collect();
+                }
+                for (l, c) in t.layers.iter_mut().zip(&d.pdk_colors) {
+                    l.color = c.clone();
+                }
+                if let Err(e) = litho_core::palette::apply(t, slug) {
+                    self.error = Some(format!("{e:#}"));
+                }
+                d.palette = slug;
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Okabe-Ito and Tol muted stay distinct for\ncolour-blind readers. Colours set in the\nlayer panel are replaced.").small().weak());
     }
 
     fn process_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

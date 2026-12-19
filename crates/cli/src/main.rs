@@ -42,11 +42,14 @@ struct Source {
     /// Override a thickness in um, e.g. --thickness met1=0.5 or die=100 (repeatable)
     #[arg(long, value_name = "LAYER=UM")]
     thickness: Vec<String>,
+    /// Colours: pdk, klayout, okabe-ito, tol-muted, tol-vibrant or viridis (metals by height)
+    #[arg(long)]
+    palette: Option<String>,
 }
 
 impl Source {
     fn open(&self) -> Result<Session> {
-        let s = Session::open(
+        let mut s = Session::open(
             &self.file,
             &OpenOpts {
                 tech: self.tech.clone(),
@@ -56,6 +59,9 @@ impl Source {
                 cell: self.cell.clone(),
             },
         )?;
+        if let Some(p) = &self.palette {
+            litho_core::palette::apply(&mut s.scene.tech, p)?;
+        }
         for n in &s.notes {
             eprintln!("note: {n}");
         }

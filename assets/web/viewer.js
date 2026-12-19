@@ -1213,6 +1213,21 @@ function cutOffset(to) {
 }
 let sync = () => {};
 function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
+// Colour palettes, resolved per layer when the file was written. The first is as exported.
+const swatches = new Map();
+function recolor(colors) {
+  colors.forEach((c, i) => { if (c) tech.layers[i].color = c; });
+  styles.forEach((y, s) => { const c = tech.layers[solids[s].layer].color; y.solid.color.set(c); y.glass.color.set(c); });
+  for (const [l, sw] of swatches) sw.style.background = l.color;
+  startMap(); section(); strip.dirty = draw = true;
+}
+function palettePicker() {
+  const list = meta.palettes || [];
+  const pick = el('select', { ariaLabel: 'Colour palette', title: 'Okabe-Ito and Tol muted stay distinct for colour-blind readers' },
+    ...list.map((p, i) => el('option', { value: i, textContent: p.name })));
+  pick.onchange = () => recolor(list[+pick.value].colors);
+  return el('label', { className: 'check' }, 'Colours ', pick);
+}
 function slider(label, min, max, step, get, set, fmt) {
   const out = el('output', { textContent: fmt(get()) });
   const r = el('input', { type: 'range', min, max, step, value: get(), ariaLabel: label });
@@ -1262,13 +1277,14 @@ function slider(label, min, max, step, get, set, fmt) {
   p.append(el('fieldset', {}, el('legend', { textContent: 'View' }), glassRow,
     check('Fade layers near the camera', state.fade, v => { state.fade = v; draw = true; })[0],
     check('Silicon substrate', state.substrate, v => { state.substrate = v; die.disabled = !v; restyle(); section(); })[0],
+    palettePicker(),
     el('label', { className: 'check', title: 'Silicon from the surface to the back of the die. Below the wells it is drawn true to size, whatever the Z scale.' }, die, ' Die thickness µm')));
   const used = new Set(topCell.cov.map(c => solids[c.s].layer));
   const tb = el('tbody'), depth = [], boxes = [], head = el('th');
   const opacity = (name, get, set) => { const r = el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: get(), ariaLabel: `${name} opacity`, className: 'glass' }); r.oninput = () => { r.title = Math.round(r.value * 100) + ' %'; set(+r.value); restyle(); }; return r; };
   const mode = () => { glassBox.checked = tech.translucent; tb.parentNode?.classList.toggle('see', tech.translucent); head.textContent = tech.translucent ? 'Opacity' : 'Thickness µm'; };
   addEventListener('keydown', e => { if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.matches?.('input[type=number]')) { tech.translucent = !tech.translucent; mode(); restyle(); } });
-  const row = (c, color, name, ...items) => { const sw = el('span', { className: 'sw' }); sw.style.background = color; tb.append(el('tr', {}, el('td', {}, el('label', {}, c, sw, name)), el('td', {}, ...items))); };
+  const row = (c, color, name, ...items) => { const sw = el('span', { className: 'sw' }); sw.style.background = color; tb.append(el('tr', {}, el('td', {}, el('label', {}, c, sw, name)), el('td', {}, ...items))); return sw; };
   for (let i = tech.layers.length - 1; i >= 0; i--) {
     const l = tech.layers[i];
     if (!used.has(i) || flat(l.kind)) continue;
@@ -1283,7 +1299,7 @@ function slider(label, min, max, step, get, set, fmt) {
       apply();
     };
     depth.push([l, n]);
-    row(c, l.color, l.name, n, opacity(l.name, () => l.glass, v => { l.glass = v; }));
+    swatches.set(l, row(c, l.color, l.name, n, opacity(l.name, () => l.glass, v => { l.glass = v; })));
   }
   const tc = el('input', { type: 'checkbox', checked: true });
   tc.onchange = () => { state.trench = tc.checked; restyle(); section(); };
