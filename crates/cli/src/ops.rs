@@ -7,7 +7,9 @@ use litho_core::cpu3d::{self, Opts3d};
 use litho_core::export::{write_model, Instancing, ModelOpts};
 use litho_core::html;
 use litho_core::section::{self, SectionOpts};
+use litho_core::scene::Scene;
 use litho_core::session::Session;
+use std::borrow::Cow;
 use litho_core::tech::parse_color;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -62,6 +64,20 @@ fn background(a: &Value) -> Result<[u8; 3]> {
         c => parse_color(c).ok_or_else(|| anyhow!("background must be dark, light or #rrggbb")),
     }
 }
+/// The scene with the layers above the silicon pulled apart, if `explode` asks for it.
+fn exploded<'a>(s: &'a Session, a: &Value) -> Result<Cow<'a, Scene>> {
+    match num(a, "explode")? {
+        Some(k) if !(0.0..=10.0).contains(&k) => bail!("explode must be between 0 and 10"),
+        Some(k) if k > 0.0 => {
+            let mut sc = s.scene.clone();
+            sc.explode = k;
+            sc.restack();
+            Ok(Cow::Owned(sc))
+        }
+        _ => Ok(Cow::Borrowed(&s.scene)),
+    }
+}
+
 fn z_scale(a: &Value) -> Result<Option<f64>> {
     match num(a, "z_scale")? {
         Some(z) if !(0.01..=1000.0).contains(&z) => bail!("z_scale must be between 0.01 and 1000"),
@@ -148,11 +164,12 @@ pub fn view3d(s: &Session, a: &Value) -> Result<Rendered> {
     let region = s.region(arr::<4>(a, "region")?)?;
     let (width, height) = size(a, 1400, 900)?;
     let mask = s.mask(&strings(a, "layers"), &strings(a, "hide"), false)?;
-    let k = s.scene.dbu();
+    let sc = exploded(s, a)?;
+    let k = sc.dbu();
     let z = z_scale(a)?.unwrap_or(1.0);
     let el = num(a, "elevation")?.unwrap_or(35.0).clamp(-89.9, 89.9);
     let mut camera =
-        cpu3d::default_camera(&s.scene, mask, region, num(a, "azimuth")?.unwrap_or(30.0), el, z, width as f64 / height as f64);
+        cpu3d::default_camera(&sc, mask, region, num(a, "azimuth")?.unwrap_or(30.0), el, z, width as f64 / height as f64);
     if let Some(v) = num(a, "zoom")? {
         if v <= 0.0 {
             bail!("zoom must be positive");
@@ -178,7 +195,7 @@ pub fn view3d(s: &Session, a: &Value) -> Result<Rendered> {
     };
     let t = camera.target;
     Ok(Rendered {
-        bytes: cpu3d::render(&s.scene, &o).png()?,
+        bytes: cpu3d::render(&sc, &o).png()?,
         mime: "image/png",
         meta: json!({"view": "3d", "width": width, "height": height, "azimuth": camera.azimuth, "elevation": camera.elevation,
             "distance_um": camera.distance, "target_um": [t.x, t.y, t.z], "z_scale": z}),
@@ -201,7 +218,7 @@ pub fn export(s: &Session, a: &Value) -> Result<Value> {
         if region.is_some() {
             bail!("the HTML viewer always contains the whole cell; choose a smaller cell instead of a region");
         }
-        let mut sc = s.scene.clone();
+        let mut sc = exploded(s, a)?.into_owned();
         let mask = s.mask(&strings(a, "layers"), &strings(a, "hide"), false)?;
         for i in 0..sc.tech.layers.len() {
             sc.tech.layers[i].visible = sc.solids.iter().enumerate().any(|(k, b)| b.layer == i && mask >> k & 1 == 1);
@@ -225,7 +242,7 @@ pub fn export(s: &Session, a: &Value) -> Result<Value> {
         },
         max_triangles: num(a, "max_triangles")?.unwrap_or(20e6) as usize,
     };
-    let i = write_model(&s.scene, path, &o)?;
+    let i = write_model(&*exploded(s, a)?, path, &o)?;
     let mut v = serde_json::to_value(i)?;
     v["output"] = json!(out);
     Ok(v)

@@ -158,6 +158,9 @@ enum Cmd {
         zoom: f64,
         #[arg(short, long, default_value_t = 1.0)]
         z_scale: f64,
+        /// Pull the layers above the silicon apart; 1 adds as much space as the stack is tall
+        #[arg(long, default_value_t = 0.0)]
+        explode: f64,
         #[arg(long)]
         no_substrate: bool,
         /// See through wires and vias to the devices below
@@ -179,6 +182,10 @@ enum Cmd {
         region: Option<String>,
         #[arg(short, long, default_value_t = 1.0)]
         z_scale: f64,
+        /// Pull the layers above the silicon apart; 1 adds as much space as the stack is tall.
+        /// In .html it is where the viewer's slider starts
+        #[arg(long, default_value_t = 0.0)]
+        explode: f64,
         /// Include the silicon block (models only)
         #[arg(long)]
         substrate: bool,
@@ -334,7 +341,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             save(&pic, r, t)?;
         }
-        Cmd::View3d { src, sel, pic, region: r, cut, azimuth, elevation, zoom, z_scale, no_substrate, translucent, opacity } => {
+        Cmd::View3d { src, sel, pic, region: r, cut, azimuth, elevation, zoom, z_scale, explode, no_substrate, translucent, opacity } => {
             if ext(&pic.output) != "png" {
                 bail!("3D views are written as .png; use `export` for models and HTML");
             }
@@ -342,15 +349,15 @@ fn run(cli: Cli) -> Result<()> {
                 &sel,
                 Some(&pic),
                 json!({"region": region(&r)?, "cut": region(&cut)?, "azimuth": azimuth, "elevation": elevation,
-                    "zoom": zoom, "z_scale": z_scale, "substrate": !no_substrate, "translucent": translucent}),
+                    "zoom": zoom, "z_scale": z_scale, "explode": explode, "substrate": !no_substrate, "translucent": translucent}),
             );
             save(&pic, ops::view3d(&with_opacity(src.open()?, &opacity)?, &a)?, t)?;
         }
-        Cmd::Export { src, sel, output, region: r, z_scale, substrate, instancing, max_triangles, translucent, opacity } => {
+        Cmd::Export { src, sel, output, region: r, z_scale, explode, substrate, instancing, max_triangles, translucent, opacity } => {
             let a = args(
                 &sel,
                 None,
-                json!({"output": output, "region": region(&r)?, "z_scale": z_scale, "substrate": substrate,
+                json!({"output": output, "region": region(&r)?, "z_scale": z_scale, "explode": explode, "substrate": substrate,
                     "instancing": instancing, "max_triangles": max_triangles, "translucent": translucent}),
             );
             let mut v = ops::export(&with_opacity(src.open()?, &opacity)?, &a)?;

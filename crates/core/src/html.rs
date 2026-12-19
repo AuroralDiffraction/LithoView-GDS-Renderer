@@ -115,7 +115,7 @@ pub fn build(sc: &Scene, title: &str, z_scale: f64) -> Result<Vec<u8>> {
     };
     let meta = serde_json::json!({
         "title": title, "cell": sc.lib.cells[sc.top].name, "dbu": sc.dbu(), "top": id[sc.top], "cells": order.len(),
-        "tech": sc.tech, "zScale": z_scale,
+        "tech": sc.tech, "zScale": z_scale, "explode": sc.explode,
         "flat": drawn(&sc.lib)[sc.top],
     });
     let safe = |s: String| s.replace("</", "<\\/").replace("<!--", "<\\!--");

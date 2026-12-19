@@ -16,6 +16,7 @@ async function unpack(id, Type) {
 // ---------------------------------------------------------------- process stack
 // Same rules as Tech::solids in the Rust core: z always follows fabrication order.
 const tech = meta.tech, dbu = meta.dbu;
+let explode = meta.explode || 0; // spread of the layers above the silicon, as a share of the stack height
 let solids = [];
 function thick(kind) { return Math.max(...tech.layers.filter(l => l.kind === kind).map(l => l.thickness), -Infinity); }
 function sti() { const t = thick('active'); return t > 0 ? t : 0.3; }
@@ -58,6 +59,15 @@ function stack() {
       default: push(0, 0);
     }
   });
+  // Exploded view: every layer above the silicon rises by one gap per layer, in stack order.
+  const k = explode;
+  if (k > 0) {
+    const above = new Set(['gate_oxide', 'poly', 'contact', 'metal', 'via', 'mim', 'pad']), rank = [];
+    let n = 0;
+    tech.layers.forEach((l, i) => { if (above.has(l.kind) && out.some(q => q.layer === i && q.z1 > q.z0)) rank[i] = ++n; });
+    const top = Math.max(0, ...out.filter(q => rank[q.layer]).map(q => q.z1)), gap = k * top / Math.max(n, 1);
+    for (const q of out) if (rank[q.layer]) { const d = gap * rank[q.layer]; q.z0 += d; q.z1 += d; q.slopeFrom += d; }
+  }
   solids = out;
 }
 stack();
@@ -1102,6 +1112,8 @@ function slider(label, min, max, step, get, set, fmt) {
   const p = $('panel');
   p.append(el('h1', { textContent: meta.title }), el('p', { textContent: `Cell ${meta.cell}, process stack ${tech.name}` }));
   p.append(slider('Z scale', 0, 1.7, 0.01, () => Math.log10(state.z), v => state.z = 10 ** v, v => '×' + (10 ** v).toFixed(1)));
+  p.append(slider('Explode', 0, 3, 0.05, () => explode, v => explode = v, v => v ? v.toFixed(2) : 'off'));
+  p.lastChild.title = 'Pull the layers above the silicon apart. 1 adds as much space as the stack is tall.';
   // Cross section controls, right below the title because they are the main tool.
   const pos = el('input', { type: 'range', min: 0, max: 1, step: 0.001, ariaLabel: 'Cut position' });
   pos.oninput = () => { cutOffset(+pos.value); apply(); };

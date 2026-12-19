@@ -1350,6 +1350,15 @@ impl App {
                 "Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom, double-click to centre",
             );
         }
+        // Exploded view, top left next to the pane title.
+        let r = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(200.0, 24.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.spacing_mut().slider_width = 90.0;
+            let explode = egui::Slider::new(&mut d.s.scene.explode, 0.0..=3.0).text("Explode").custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v:.2}") });
+            if ui.add(explode).on_hover_text("Pull the layers above the silicon apart. 1 adds as much space as the stack is tall.").changed() {
+                d.s.scene.restack();
+            }
+        });
         let r = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-232.0, 4.0), Vec2::new(228.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             for (t, az, el) in [("Side", 90.0, 10.0), ("Front", 0.0, 10.0), ("Top", 0.0, 89.9), ("Iso", 30.0, 35.0)] {

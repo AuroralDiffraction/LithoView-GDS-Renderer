@@ -516,6 +516,34 @@ mod tests {
     }
 
     #[test]
+    fn explode_lifts_only_the_back_end() {
+        let mut s = demo(4, 4);
+        let flat = s.scene.solids.clone();
+        let tech = s.scene.tech.clone();
+        let top = flat.iter().filter(|b| b.z1 > 0.0 && b.z0 >= 0.0).map(|b| b.z1).fold(0.0, f64::max);
+        s.scene.explode = 1.0;
+        s.scene.restack();
+        let mut lifts = vec![];
+        for (a, b) in flat.iter().zip(&s.scene.solids) {
+            let lift = b.z0 - a.z0;
+            assert!((b.z1 - a.z1 - lift).abs() < 1e-9 && (b.slope_from - a.slope_from - lift).abs() < 1e-9, "a body keeps its height");
+            if a.z1 <= 0.0 {
+                assert_eq!(lift, 0.0, "{} is in the silicon and stays", tech.layers[a.layer].id);
+            } else {
+                assert!(lift > 0.0, "{} rises", tech.layers[a.layer].id);
+                lifts.push((a.layer, lift));
+            }
+        }
+        // One step per layer, in stack order, up to the stack height for explode = 1.
+        lifts.sort_by(|x, y| x.0.cmp(&y.0));
+        assert!(lifts.windows(2).all(|w| if w[0].0 == w[1].0 { (w[0].1 - w[1].1).abs() < 1e-9 } else { w[1].1 > w[0].1 }));
+        assert!((lifts.last().unwrap().1 - top).abs() < 1e-9);
+        s.scene.explode = 0.0;
+        s.scene.restack();
+        assert!(flat.iter().zip(&s.scene.solids).all(|(a, b)| a.z0 == b.z0 && a.z1 == b.z1));
+    }
+
+    #[test]
     fn die_has_a_back_side() {
         let mut s = demo(4, 4);
         let all = u64::MAX;

@@ -530,6 +530,33 @@ impl Tech {
     }
 
     /// Derives every body's z range from the process order. z = 0 is the silicon surface.
+    /// Exploded view: lifts every layer above the silicon surface by a gap per layer, in
+    /// stack order, so the layers float apart. Silicon (wells, junctions, channels) stays.
+    /// `k` is the total spread as a share of the stack height: 1 doubles it.
+    pub fn explode(&self, mut solids: Vec<Solid>, k: f64) -> Vec<Solid> {
+        if !(k > 0.0) {
+            return solids;
+        }
+        let above = |k: Kind| matches!(k, Kind::GateOxide | Kind::Poly | Kind::Contact | Kind::Metal | Kind::Via | Kind::Mim | Kind::Pad);
+        let mut rank = vec![0usize; self.layers.len()];
+        let mut n = 0;
+        for (i, l) in self.layers.iter().enumerate() {
+            if above(l.kind) && solids.iter().any(|s| s.layer == i && s.z1 > s.z0) {
+                n += 1;
+                rank[i] = n;
+            }
+        }
+        let top = solids.iter().filter(|s| rank[s.layer] > 0).map(|s| s.z1).fold(0.0, f64::max);
+        let gap = k * top / n.max(1) as f64;
+        for s in solids.iter_mut().filter(|s| rank[s.layer] > 0) {
+            let d = gap * rank[s.layer] as f64;
+            s.z0 += d;
+            s.z1 += d;
+            s.slope_from += d;
+        }
+        solids
+    }
+
     pub fn solids(&self) -> Vec<Solid> {
         let sti = self.sti();
         let junction = self.thick(Kind::Diffusion).unwrap_or(0.1).min(sti * 0.9);

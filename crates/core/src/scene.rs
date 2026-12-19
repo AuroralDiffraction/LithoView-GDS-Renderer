@@ -97,6 +97,9 @@ pub struct Scene {
     pub lib: Arc<Library>,
     pub tech: Tech,
     pub solids: Vec<Solid>,
+    /// Exploded view: spread of the layers above the silicon, as a share of the stack
+    /// height. 0 is the real stack. Takes effect on [`restack`](Scene::restack).
+    pub explode: f64,
     pub cells: Vec<SCell>,
     pub top: usize,
     /// Bodies that are cuts (contacts and vias).
@@ -172,12 +175,12 @@ impl Scene {
             sc.insts = insts;
             sc.nodes = nodes;
         }
-        Scene { lib, tech, solids, cells, top, cuts, doping, notes }
+        Scene { lib, tech, solids, explode: 0.0, cells, top, cuts, doping, notes }
     }
 
     /// Applies new thicknesses. Geometry is stored without heights, so this is instant.
     pub fn restack(&mut self) {
-        self.solids = self.tech.solids();
+        self.solids = self.tech.explode(self.tech.solids(), self.explode);
     }
 
     /// Bit mask of the solids whose layers are visible. `flat` includes 2D-only markers.
