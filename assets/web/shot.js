@@ -46,6 +46,7 @@ uniform sampler2D uVis0, uVis1, uVis2, uAux, uPitch, uLut;
 uniform int uLayers; uniform vec2 uLutN; uniform float uOffset, uNoise, uVivid;
 uniform vec2 uSize; uniform float uThick; uniform mat3 uInv;
 uniform vec3 uLDir[5]; uniform float uLRad[5]; uniform vec3 uLCol[5];
+uniform vec3 uTint[12]; uniform float uMetal[12]; uniform vec3 uSiTint; uniform vec4 uLook; // base, sheen, rainbow, tint
 varying vec3 vObj; varying vec3 vWorld; varying vec3 vNW; varying vec3 vNO;
 
 float sm(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
@@ -95,6 +96,12 @@ vec3 spectral(float nm) {
   vec3 rgb = vec3(3.2406 * c.x - 1.5372 * c.y - 0.4986 * c.z, -0.9689 * c.x + 1.8758 * c.y + 0.0415 * c.z, 0.0557 * c.x - 0.2040 * c.y + 1.0570 * c.z);
   return max(rgb, 0.0) * 0.55;
 }
+vec3 saturate3(vec3 c) { float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); return max(l + (c - l) * uVivid, 0.0); }
+vec3 shade(vec3 f, vec3 tint) {
+  f = saturate3(f);
+  float l = dot(f, vec3(0.2126, 0.7152, 0.0722));
+  return f * (1.0 - uLook.w) + tint * (0.2 + 1.3 * l) * uLook.w;
+}
 float pitchUm(float code) { code = floor(code * 255.0 + 0.5); return code < 0.5 ? 0.0 : 0.2 * pow(250.0, (code - 1.0) / 254.0); }
 float diffuseOf(vec3 n) {
   float d = 0.0;
@@ -108,21 +115,27 @@ vec3 top(vec3 N, vec3 V, vec3 R, float cosv) {
   vec4 pc = texture2D(uPitch, f);
   float edge = a.r * 255.0 / 127.0, pad = a.g, gx = a.b, gy = a.a;
   float off = (floor(pc.b * 255.0 + 0.5) - 128.0) / 127.0 * uOffset + tnoise(f);
+  // As shot.rs: every area its face-on die-shot colour, lit softly; metal also mirrors the
+  // lights with an angle-dependent colour and carries the rainbows.
   vec4 v0 = texture2D(uVis0, f), v1 = texture2D(uVis1, f), v2 = texture2D(uVis2, f);
-  vec3 film = vec3(0.0); float used = 0.0;
+  vec3 base = vec3(0.0), sheen = vec3(0.0); float used = 0.0;
   for (int i = 0; i < 12; i++) {
     if (i >= uLayers) break;
     float s = i < 4 ? v0[i] : i < 8 ? v1[i - 4] : v2[i - 8];
-    if (s > 0.0) { film += s * lut(i, cosv, off); used += s; }
+    if (s > 0.0) {
+      base += s * shade(lut(i, 1.0, off), uTint[i]);
+      if (uMetal[i] > 0.5) sheen += s * lut(i, cosv, off);
+      used += s;
+    }
   }
-  film += max(1.0 - used, 0.0) * lut(uLayers, cosv, off);
-  float l = dot(film, vec3(0.2126, 0.7152, 0.0722));
-  film = max(l + (film - l) * uVivid, 0.0);
+  base += max(1.0 - used, 0.0) * shade(lut(uLayers, 1.0, off), uSiTint);
+  sheen = saturate3(sheen);
   float scatter = 1.0 - exp(-0.7 * edge);
-  vec3 mirror = env(R, 0.05 + 0.12 * scatter);
-  float diffuse = 0.02 + 0.03 * diffuseOf(N);
-  vec3 c = film * (mirror * (1.0 - 0.7 * scatter) + diffuse * (1.0 + 1.5 * scatter));
+  vec3 mirror = env(R, 0.06 + 0.1 * scatter);
+  float diffuse = (uLook.x + 0.08 * diffuseOf(N)) * (1.0 - 0.25 * scatter);
+  vec3 c = base * diffuse + sheen * mirror * uLook.y * (1.0 - 0.6 * scatter);
   if (pad > 0.0) c = c * (1.0 - pad) + pad * (0.82 * env(R, 0.18) + 0.24 * diffuse);
+  float rainbow = uLook.z;
   if (gx > 0.01 || gy > 0.01) {
     vec3 vo = uInv * V;
     float px = pitchUm(pc.r), py = pitchUm(pc.g);
@@ -137,7 +150,7 @@ vec3 top(vec3 N, vec3 V, vec3 R, float cosv) {
         for (int m = 1; m <= 3; m++) {
           float nm = p * abs(along) / float(m) * 1000.0;
           if (nm < 380.0 || nm > 720.0) continue;
-          c += spectral(nm) * 0.55 * g * fall / float(m) * (1.0 - pad) * uLCol[i];
+          c += spectral(nm) * rainbow * g * fall / float(m) * (1.0 - pad) * uLCol[i];
         }
       }
     }
@@ -188,6 +201,10 @@ async function start() {
       uLDir: { value: L.map(l => new THREE.Vector3(l[0], l[1], l[2]).normalize()) },
       uLRad: { value: L.map(l => l[3]) },
       uLCol: { value: L.map(l => new THREE.Vector3(l[4], l[5], l[6])) },
+      uTint: { value: Array.from({ length: 12 }, (_, i) => new THREE.Vector3(...(meta.tints[i] || [0, 0, 0]))) },
+      uMetal: { value: Array.from({ length: 12 }, (_, i) => meta.metal[i] ? 1 : 0) },
+      uSiTint: { value: new THREE.Vector3(...meta.siliconTint) },
+      uLook: { value: new THREE.Vector4(meta.look.base, meta.look.sheen, meta.look.rainbow, meta.look.tint) },
     },
   });
   const geo = new THREE.BoxGeometry(W, H, T);
@@ -228,8 +245,8 @@ async function start() {
     if (!last) return;
     const d = [e.clientX - last[0], e.clientY - last[1]];
     last = [e.clientX, e.clientY];
-    vel = [d[0] * 0.35, d[1] * 0.35];
-    die.quaternion.premultiply(q(Y, vel[0])).premultiply(q(X, vel[1]));
+    die.quaternion.premultiply(q(Y, d[0] * 0.35)).premultiply(q(X, d[1] * 0.35));
+    vel = [d[0] * 0.12, d[1] * 0.12];
   });
   const up = () => { last = null; el.classList.remove('drag'); };
   el.addEventListener('pointerup', up);
@@ -256,7 +273,7 @@ async function start() {
     if (spin) die.quaternion.premultiply(q(Y, 0.6));
     else if (target) { die.quaternion.slerp(target, 0.12); if (die.quaternion.angleTo(target) < 1e-3) target = null; }
     else if (!last && (Math.abs(vel[0]) + Math.abs(vel[1]) > 0.01)) {
-      vel = [vel[0] * 0.94, vel[1] * 0.94];
+      vel = [vel[0] * 0.9, vel[1] * 0.9];
       die.quaternion.premultiply(q(Y, vel[0])).premultiply(q(X, vel[1]));
     }
     camera.position.set(0, 0, radius / Math.sin(14 * Math.PI / 180) * 1.02 / zoom);

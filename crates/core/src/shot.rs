@@ -45,10 +45,6 @@ pub const BORDER: f64 = 0.03;
 pub const SEAL: f64 = 0.008;
 /// Most reflecting layers kept; lower ones merge into the silicon.
 pub const MAX_LAYERS: usize = 11;
-/// Dummy fill in empty areas of each metal, as foundries require for density: squares of
-/// half the pitch, the pitch following the layout size within `FILL[0..2]` um, kept
-/// `FILL[2]` um away from drawn shapes.
-pub const FILL: [f64; 3] = [1.2, 4.0, 0.8];
 
 /// A layer whose top surface reflects.
 #[derive(Clone, Debug)]
@@ -57,7 +53,17 @@ pub struct Reflector {
     /// Dielectric above its top surface, um.
     pub depth: f64,
     pub metal: bool,
+    /// Its hue in an enhanced die shot, linear RGB.
+    pub tint: [f64; 3],
 }
+
+/// Hues of an enhanced die shot: the top metal pale gold, lower metals blue, teal, magenta
+/// and olive, then copper; poly red-brown; silicon dark green.
+pub const METAL_TINTS: [[f64; 3]; 6] = [[1.0, 0.86, 0.6], [0.5, 0.58, 0.95], [0.42, 0.8, 0.72], [0.88, 0.56, 0.82], [0.8, 0.74, 0.42], [0.72, 0.52, 0.42]];
+pub const POLY_TINT: [f64; 3] = [0.78, 0.4, 0.34];
+pub const SILICON_TINT: [f64; 3] = [0.12, 0.24, 0.19];
+/// How much of a layer's colour is its die-shot hue rather than its film colour.
+pub const TINT: f64 = 0.6;
 
 /// Material maps of a die seen from above. Rows run from the top (north) edge.
 pub struct Shot {
@@ -144,48 +150,25 @@ impl Shot {
         tops.truncate(MAX_LAYERS);
         let top = tops.first().map_or(1.0, |t| t.1);
         let surface = top + PASSIVATION;
-        let layers: Vec<Reflector> = tops.iter().map(|t| Reflector { name: sc.tech.layers[t.0].name.clone(), depth: surface - t.1, metal: t.2 }).collect();
+        let mut rank = 0;
+        let layers: Vec<Reflector> = tops
+            .iter()
+            .map(|t| {
+                let tint = if t.2 {
+                    rank += 1;
+                    METAL_TINTS[(rank - 1).min(METAL_TINTS.len() - 1)]
+                } else {
+                    POLY_TINT
+                };
+                Reflector { name: sc.tech.layers[t.0].name.clone(), depth: surface - t.1, metal: t.2, tint }
+            })
+            .collect();
         let channels = layers.len().div_ceil(4).max(1) * 4;
 
         // Visible share: each layer shows where nothing above covers it.
         let n = w * h;
         let min_px = 0.25;
-        let mut covs: Vec<Vec<f32>> = tops.par_iter().map(|t| coverage(sc, &view, w, h, mask_of(t.0), min_px)).collect();
-        // Dummy fill: where a metal has nothing within the keep-out distance, inside the
-        // layout. Each layer's grid is offset so that they do not line up.
-        let keep = ((FILL[2] / tex_um).round() as usize).max(1);
-        let fill_pitch = (span * dbu / 60.0).clamp(FILL[0], FILL[1]);
-        let mut fill_edges = (vec![0.0f64; n], vec![0.0f64; n]);
-        let inside = |x: usize, y: usize| {
-            let (px, py) = (view.rect.x0 + (x as f64 + 0.5) / k, view.rect.y1 - (y as f64 + 0.5) / k);
-            px > ext.x0 && px < ext.x1 && py > ext.y0 && py < ext.y1
-        };
-        let mut fills: Vec<Vec<f32>> = vec![vec![]; tops.len()];
-        for (c, t) in tops.iter().enumerate() {
-            if sc.tech.layers[t.0].kind != Kind::Metal {
-                continue;
-            }
-            let near = blur(&covs[c].iter().map(|&v| v as f64).collect::<Vec<_>>(), w, h, keep);
-            let (fs, fp) = (fill_pitch * 0.5, fill_pitch);
-            let o = if c % 2 == 1 { fp * 0.5 } else { 0.0 };
-            let (ox, oy) = (o, o);
-            let f: Vec<f32> = (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let (x, y) = (i % w, i / w);
-                    if near[i] > 0.002 || !inside(x, y) {
-                        return 0.0;
-                    }
-                    let x0 = x as f64 * tex_um + ox;
-                    let y0 = y as f64 * tex_um + oy;
-                    (square_wave(x0, x0 + tex_um, fs, fp) * square_wave(y0, y0 + tex_um, fs, fp)) as f32
-                })
-                .collect();
-            for (v, a) in covs[c].iter_mut().zip(&f) {
-                *v = v.max(*a);
-            }
-            fills[c] = f;
-        }
+        let covs: Vec<Vec<f32>> = tops.par_iter().map(|t| coverage(sc, &view, w, h, mask_of(t.0), min_px)).collect();
         let mut vis = vec![0u8; n * channels];
         let mut open = vec![1.0f32; n];
         // The seal ring: top metal in a band just inside the scribe border.
@@ -194,20 +177,18 @@ impl Shot {
             let d = (px - die.x0).min(die.x1 - px).min(py - die.y0).min(die.y1 - py);
             d > border * 0.35 && d < border * 0.35 + SEAL * span
         };
-        // Fill squares: two edges of length s along each axis per cell of p x p, in texel
-        // lengths per texel.
-        let fill_edge = 2.0 * (fill_pitch * 0.5) / (fill_pitch * fill_pitch) * tex_um;
+        // Visible metal per texel, for gratings below.
+        let mut metal = vec![0.0f64; n];
         for (c, cov) in covs.iter().enumerate() {
-            let fill = &fills[c];
-            vis.par_chunks_mut(channels).zip(open.par_iter_mut()).zip(fill_edges.0.par_iter_mut().zip(fill_edges.1.par_iter_mut())).enumerate().for_each(|(i, ((v, o), (ex, ey)))| {
+            let is_metal = tops[c].2;
+            vis.par_chunks_mut(channels).zip(open.par_iter_mut()).zip(metal.par_iter_mut()).enumerate().for_each(|(i, ((v, o), m))| {
                 let mut a = cov[i];
                 if c == 0 && ring(i % w, i / w) {
                     a = 1.0;
                 }
                 let seen = a * *o;
-                if !fill.is_empty() && fill[i] > 0.0 || (!fill.is_empty() && a == 0.0 && false) {
-                    *ex += fill_edge * *o as f64;
-                    *ey += fill_edge * *o as f64;
+                if is_metal {
+                    *m += seen as f64;
                 }
                 v[c] = (seen * 255.0).round() as u8;
                 *o *= 1.0 - a;
@@ -215,21 +196,18 @@ impl Shot {
         }
         let pad = if pads != 0 { coverage(sc, &view, w, h, pads, min_px) } else { vec![0.0; n] };
 
-        // Edges: length of edges running along x and along y per texel, um, of all metals.
+        // Edges: length of edges running along x and along y per texel, of all metals.
         let metals = tops.iter().filter(|t| t.2).fold(0u64, |m, t| m | mask_of(t.0));
         let mut edges = Edges { sc, to_px: Xf { a: k, b: 0.0, c: 0.0, d: -k, tx: -view.rect.x0 * k, ty: view.rect.y1 * k }, w, h, lx: vec![0.0; n], ly: vec![0.0; n], mask: metals };
         walk(sc, &view, metals, min_px, &mut edges);
-        // Fill counts where any fill square shows; spread it over its cell by the blur below.
-        for i in 0..n {
-            edges.lx[i] += fill_edges.0[i];
-            edges.ly[i] += fill_edges.1[i];
-        }
         let to_um = tex_um;
         let raw: Vec<f32> = edges.lx.iter().zip(&edges.ly).map(|(a, b)| (a + b) as f32).collect();
-        // Gratings need many periods: average over a window of a few um.
-        let r = ((2.0 / to_um).round() as usize).clamp(1, w.max(h) / 16 + 1);
+        // Gratings need many periods: average over a window of a few um. Only dense,
+        // regular patterns count, and the rainbow sits on the metal itself, never beside it.
+        let r = ((2.5 / to_um).round() as usize).clamp(1, w.max(h) / 16 + 1);
         let lx = blur(&edges.lx, w, h, r);
         let ly = blur(&edges.ly, w, h, r);
+        let around = blur(&metal, w, h, r);
         let area = 1.0f64; // texel area in texel units
         let mut aux = vec![[0u8; 4]; n];
         let mut pitch = vec![[0u8, 0, 128, 0]; n];
@@ -244,15 +222,20 @@ impl Shot {
             a[1] = (pad[i] * 255.0).round() as u8;
             let (ex, ey) = (lx[i], ly[i]);
             let dens = (ex + ey) / (area * to_um); // um^-1
-            let strength = smooth(0.05, 0.6, dens);
+            // Dense edges on metal that is itself there, in a metal area, not beside one.
+            let strength = smooth(0.4, 1.4, dens) * smooth(0.3, 0.8, metal[i]) * smooth(0.2, 0.6, around[i]);
             let tot = (ex + ey).max(1e-12);
+            // One direction dominating makes a cleaner grating.
+            let order = 0.4 + 0.6 * ((ex - ey).abs() / tot).sqrt();
             // Edges running along y form a grating whose vector points along x.
-            let (sx, sy) = (strength * (ey / tot), strength * (ex / tot));
+            let (sx, sy) = (strength * order * (ey / tot), strength * order * (ex / tot));
             a[2] = (sx.clamp(0.0, 1.0) * 255.0).round() as u8;
             a[3] = (sy.clamp(0.0, 1.0) * 255.0).round() as u8;
             // Lines of pitch p have two edges per period: p = 2 area / length.
-            let px = if ey > 1e-9 { 2.0 * area / ey * to_um } else { 0.0 };
-            let py = if ex > 1e-9 { 2.0 * area / ex * to_um } else { 0.0 };
+            // Finer pitches only diffract at grazing angles; the look keeps them within
+            // `PITCH` so that dense metal shows rainbows as the die turns.
+            let px = if ey > 1e-9 { (2.0 * area / ey * to_um).clamp(PITCH[0], PITCH[1]) } else { 0.0 };
+            let py = if ex > 1e-9 { (2.0 * area / ex * to_um).clamp(PITCH[0], PITCH[1]) } else { 0.0 };
             *p = [pitch_code(px), pitch_code(py), offset_code(-CMP * (density[i] - mean)), 0];
         });
 
@@ -272,13 +255,6 @@ impl Shot {
         }
     }
 }
-
-/// Share of `[a, b]` covered by a square wave that is on for `s` of every `p`.
-fn square_wave(a: f64, b: f64, s: f64, p: f64) -> f64 {
-    let f = |x: f64| (x / p).floor() * s + (x.rem_euclid(p)).min(s);
-    ((f(b) - f(a)) / (b - a)).clamp(0.0, 1.0)
-}
-
 
 fn smooth(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -512,6 +488,12 @@ pub fn thickness_noise(x: f64, y: f64) -> f64 {
     NOISE_UM * s / 1.875
 }
 pub const NOISE_UM: f64 = 0.035;
+/// Soft light on the face-on film colours, mirror strength of metal, and rainbow strength.
+pub const BASE_LIGHT: f64 = 0.55;
+pub const SHEEN: f64 = 0.55;
+pub const RAINBOW: f64 = 1.0;
+/// Range of grating pitches, um.
+pub const PITCH: [f64; 2] = [0.8, 8.0];
 
 /// 32-bit integer hash to -1..1; the HTML shader uses the same one.
 fn hash2(x: i64, y: i64) -> f64 {
@@ -545,11 +527,11 @@ struct Light {
 fn lights() -> [Light; 5] {
     [
         // Large overhead softbox: what a tilted die mirrors.
-        Light { dir: DVec3::new(0.0, 0.9, -0.42).normalize(), radius: 0.5, color: [0.42, 0.42, 0.45] },
+        Light { dir: DVec3::new(0.0, 0.9, -0.42).normalize(), radius: 0.5, color: [0.3, 0.3, 0.32] },
         // Key softbox upper left, warm.
-        Light { dir: DVec3::new(-0.45, 0.6, 0.66).normalize(), radius: 0.34, color: [1.0, 0.96, 0.9] },
+        Light { dir: DVec3::new(-0.45, 0.6, 0.66).normalize(), radius: 0.34, color: [0.6, 0.58, 0.55] },
         // Fill right, cool.
-        Light { dir: DVec3::new(0.7, 0.2, 0.68).normalize(), radius: 0.24, color: [0.55, 0.62, 0.72] },
+        Light { dir: DVec3::new(0.7, 0.2, 0.68).normalize(), radius: 0.24, color: [0.4, 0.45, 0.52] },
         // Coaxial light, as under a microscope: what makes a face-on die colourful.
         Light { dir: DVec3::new(0.0, 0.0, 1.0), radius: 0.5, color: [0.45, 0.45, 0.45] },
         // Low rim from behind.
@@ -842,33 +824,51 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
     let si: f64 = 1.0 - vis[..nl].iter().sum::<f64>();
     let off = cmp + thickness_noise(fx, fy);
 
-    // Thin-film reflectance of the mixture of reflectors under this point.
-    let mut film_rgb = [0.0; 3];
+    // Two looks, as in an enhanced die shot. Every area shows its film colour as seen face
+    // on, steady and lit softly, whatever the angle. Only metal, the strong reflector, also
+    // mirrors the lights, with a colour that shifts with the angle, and carries rainbows.
+    // The base colour is the layer's die-shot hue, shaded by its film colour, so thickness
+    // changes still show as clouds of colour.
+    let shade = |f: [f64; 3], tint: [f64; 3]| {
+        let f = saturate(f, vivid);
+        let l = 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
+        [0, 1, 2].map(|k| f[k] * (1.0 - TINT) + tint[k] * (0.2 + 1.3 * l) * TINT)
+    };
+    let mut base = [0.0; 3];
+    let mut sheen = [0.0; 3];
     for c in 0..nl {
         if vis[c] > 0.0 {
-            let f = lut.get(c, cos_v, off);
+            let f0 = shade(lut.get(c, 1.0, off), shot.layers[c].tint);
             for k in 0..3 {
-                film_rgb[k] += vis[c] * f[k];
+                base[k] += vis[c] * f0[k];
+            }
+            if shot.layers[c].metal {
+                let f = lut.get(c, cos_v, off);
+                for k in 0..3 {
+                    sheen[k] += vis[c] * f[k];
+                }
             }
         }
     }
-    let f = lut.get(nl, cos_v, off);
+    let f = shade(lut.get(nl, 1.0, off), SILICON_TINT);
     for k in 0..3 {
-        film_rgb[k] += si.max(0.0) * f[k];
+        base[k] += si.max(0.0) * f[k];
     }
-    let film_rgb = saturate(film_rgb, vivid);
+    let sheen = saturate(sheen, vivid);
 
-    // Line edges scatter light out of the mirror direction: darker, a little hazy.
+    // Line edges scatter light: slightly darker, and they dull the mirror.
     let scatter = 1.0 - (-0.7 * edge).exp();
-    let mirror = env(refl, 0.05 + 0.12 * scatter, ls);
-    let mut diffuse = 0.02;
+    let mirror = env(refl, 0.06 + 0.1 * scatter, ls);
+    let mut lambert = 0.0;
     for l in ls {
-        diffuse += nc.dot(l.dir).max(0.0) * 0.03 * (l.color[0] + l.color[1] + l.color[2]) / 3.0;
+        lambert += nc.dot(l.dir).max(0.0) * (l.color[0] + l.color[1] + l.color[2]) / 3.0;
     }
+    let soft = (BASE_LIGHT + 0.08 * lambert) * (1.0 - 0.25 * scatter);
     let mut c = [0.0; 3];
     for k in 0..3 {
-        c[k] = film_rgb[k] * (mirror[k] * (1.0 - 0.7 * scatter) + diffuse * (1.0 + 1.5 * scatter));
+        c[k] = base[k] * soft + sheen[k] * mirror[k] * SHEEN * (1.0 - 0.6 * scatter);
     }
+    let diffuse = soft;
     // Pad openings: bare aluminium, slightly rough, no film.
     if pad > 0.0 {
         let e = env(refl, 0.18, ls);
@@ -898,7 +898,7 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
                         continue;
                     }
                     let s = spectral(nm);
-                    let k = 0.55 * g * fall / m as f64 * (1.0 - pad);
+                    let k = RAINBOW * g * fall / m as f64 * (1.0 - pad);
                     for q in 0..3 {
                         c[q] += s[q] * k * l.color[q];
                     }
@@ -1028,6 +1028,10 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "size": shot.size, "thickness": shot.thickness, "layers": shot.layers.len(),
         "names": shot.layers.iter().map(|l| &l.name).collect::<Vec<_>>(),
         "lut": [lut.cos_n, lut.off_n], "offset": OFFSET, "noise": NOISE_UM,
+        "tints": shot.layers.iter().map(|l| l.tint).collect::<Vec<_>>(),
+        "metal": shot.layers.iter().map(|l| l.metal).collect::<Vec<_>>(),
+        "siliconTint": SILICON_TINT,
+        "look": {"base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT},
         "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2]]).collect::<Vec<_>>(),
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),
