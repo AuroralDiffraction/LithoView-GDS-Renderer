@@ -26,14 +26,14 @@ target\release\lithoview-gui.exe layout.gds
 |---|---|
 | Move in 3D | Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom to the cursor, double-click to centre, WASD + Q/E to travel |
 | Move in the top view | Drag, wheel |
-| Jump elsewhere | Click or drag in the overview map, bottom left. White is the top view, blue the 3D view, yellow the section line |
-| Cut | *Cut X* or *Cut Y* for a line through the centre, or the *Cut* tool (C) to draw one at any angle. Drag its ends or middle to adjust |
+| Jump elsewhere | Click or drag in the overview map, bottom left. White is the top view, blue the 3D view, yellow the section line, which can be dragged there too |
+| Cut | *Cut X* or *Cut Y* for a line through the centre, or Shift-drag to draw one at any angle. Drag the line or its ends to move it, in the top view or the overview map; Ctrl turns off snapping to horizontal and vertical |
 | Open the 3D view along the cut | *Cut 3D* (X). The side you look into stays |
 | Zoom the section | Wheel, drag; double-click resets |
 | See through layers | *Translucent* (T). The layer panel then shows an opacity slider per layer |
 | Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
-| List shapes at a point | *Inspect* tool (I) |
-| Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer |
+| List shapes at a point | Click in the top view. Esc closes the list |
+| Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
 
 The 3D view turns around the surface in the middle of the view, and panning keeps the grabbed point under the cursor. The camera stays above the wafer and outside the silicon. Layers close to it fade, down to 12 % opacity, and zooming continues through them to the devices. *3D options* turns this off.

@@ -80,7 +80,6 @@ fn main() -> eframe::Result {
                 status: "Open a GDSII file, or drop one here".into(),
                 error: None,
                 layout: Layout::All,
-                tool: Tool::Pan,
                 shot,
                 frames: 0,
                 start: demo_view,
@@ -105,12 +104,6 @@ enum Layout {
     Cut,
     Three,
 }
-#[derive(Clone, Copy, PartialEq)]
-enum Tool {
-    Pan,
-    Cut,
-    Inspect,
-}
 #[derive(Clone, Copy)]
 enum Grab {
     New,
@@ -132,6 +125,8 @@ struct Doc {
     cam: Camera,
     cut: [(f64, f64); 2],
     grab: Option<Grab>,
+    /// Same for the cut line in the overview map.
+    mini_grab: Option<Grab>,
     cut3d: bool,
     substrate: bool,
     show_unmapped: bool,
@@ -203,7 +198,6 @@ struct App {
     status: String,
     error: Option<String>,
     layout: Layout,
-    tool: Tool,
     shot: Option<PathBuf>,
     frames: usize,
     start: Option<[f64; 4]>,
@@ -236,6 +230,7 @@ impl Doc {
             cam,
             cut: [(e.x0, y), (e.x1, y)],
             grab: None,
+            mini_grab: None,
             cut3d: false,
             substrate: true,
             show_unmapped: false,
@@ -497,14 +492,6 @@ impl App {
             for (l, t) in [(Layout::All, "All views"), (Layout::Top, "Top"), (Layout::Cut, "Section"), (Layout::Three, "3D")] {
                 ui.selectable_value(&mut self.layout, l, t);
             }
-            ui.separator();
-            for (l, t, h) in [
-                (Tool::Pan, "Pan", "Drag to move the top view (V)"),
-                (Tool::Cut, "Cut", "Drag in the top view to draw the section line; drag its ends or middle to move it (C). Shift does the same with any tool."),
-                (Tool::Inspect, "Inspect", "Click in the top view to list the shapes at a point (I)"),
-            ] {
-                ui.selectable_value(&mut self.tool, l, t).on_hover_text(h);
-            }
             if let Some(d) = &mut self.doc {
                 ui.separator();
                 if ui.button("Fit").on_hover_text("Show the whole cell (F)").clicked() {
@@ -656,14 +643,45 @@ impl App {
         let paint = ui.painter_at(area);
         paint.image(d.mini.as_ref().unwrap().1.id(), rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         let at = |x: f64, y: f64| Pos2::new(rect.left() + ((x - e.x0) * k) as f32, rect.bottom() - ((y - e.y0) * k) as f32);
-        if resp.clicked() || resp.dragged() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let p = rect.clamp(p);
-                d.go_to(e.x0 + (p.x - rect.left()) as f64 / k, e.y0 + (rect.bottom() - p.y) as f64 / k);
+        // The cut line can be moved here too: drag it or its ends, or Shift-drag a new one.
+        // Anything else moves the views to the pointer.
+        let world = |p: Pos2| (e.x0 + (p.x - rect.left()) as f64 / k, e.y0 + (rect.bottom() - p.y) as f64 / k);
+        let shift = ui.input(|i| i.modifiers.shift);
+        let (ca, cb) = (at(d.cut[0].0, d.cut[0].1), at(d.cut[1].0, d.cut[1].1));
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
+                d.mini_grab = match grab_at(p, ca, cb) {
+                    Grab::New if !shift => None,
+                    Grab::New => {
+                        let w = world(p);
+                        d.set_cut(w, w);
+                        Some(Grab::New)
+                    }
+                    g => Some(g),
+                };
             }
         }
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        match (d.mini_grab, resp.interact_pointer_pos()) {
+            (Some(g), Some(p)) if resp.dragged() => {
+                let v = resp.drag_delta();
+                let snap = !ui.input(|i| i.modifiers.command);
+                drag_cut(d, g, world(rect.clamp(p)), (v.x as f64 / k, -v.y as f64 / k), snap);
+            }
+            (None, Some(p)) if resp.clicked() || resp.dragged() => {
+                let w = world(rect.clamp(p));
+                d.go_to(w.0, w.1);
+            }
+            _ => {}
+        }
+        if resp.drag_stopped() {
+            d.mini_grab = None;
+        }
+        if let (Some(p), None) = (resp.hover_pos(), d.mini_grab) {
+            ui.ctx().set_cursor_icon(match grab_at(p, ca, cb) {
+                Grab::Whole => egui::CursorIcon::Grab,
+                Grab::Start | Grab::End => egui::CursorIcon::Move,
+                Grab::New => egui::CursorIcon::Crosshair,
+            });
         }
         let [a, b] = d.cut;
         paint.line_segment([at(a.0, a.1), at(b.0, b.1)], Stroke::new(1.0, CUT));
@@ -782,6 +800,25 @@ impl App {
                 if ui.small_button("All").clicked() {
                     d.s.scene.tech.layers.iter_mut().filter(|l| !l.kind.flat()).for_each(|l| l.visible = true);
                 }
+                ui.menu_button("Walls", |ui| {
+                    if ui
+                        .button("Typical angles")
+                        .on_hover_text("Metals 5°, poly 2°, MiM 3° narrower at the top; contacts and vias 3° wider at the top. Silicon stays vertical.")
+                        .clicked()
+                    {
+                        d.s.scene.tech.typical_sidewalls();
+                        d.s.scene.restack();
+                        ui.close();
+                    }
+                    if ui.button("All vertical").clicked() {
+                        d.s.scene.tech.vertical_sidewalls();
+                        d.s.scene.restack();
+                        ui.close();
+                    }
+                    ui.label(egui::RichText::new("Set single layers with the … button\nat the end of their row.").small().weak());
+                })
+                .response
+                .on_hover_text("Sidewall angles of all layers");
             });
         });
         ui.separator();
@@ -854,6 +891,9 @@ impl App {
                         l.color = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !l.kind.flat() && sidewall_menu(ui, l) {
+                            restack = Some(i);
+                        }
                         if glass && !l.kind.flat() {
                             percent(ui, l.glass.get_or_insert(l.kind.glass()));
                         } else if l.kind != Kind::Implant {
@@ -883,29 +923,6 @@ impl App {
                         });
                     });
                 });
-                if !l.kind.flat() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        let sw = egui::DragValue::new(&mut l.sidewall_deg).range(-79.9..=79.9).speed(0.1).max_decimals(2).suffix("°");
-                        if ui
-                            .add_sized([68.0, 18.0], sw)
-                            .on_hover_text("Sidewall angle from vertical. 0 is vertical. A positive angle insets the top; the drawn polygon is the bottom face.")
-                            .changed()
-                        {
-                            restack = Some(i);
-                        }
-                        let mut depth = l.etch_depth_um.unwrap_or(l.thickness);
-                        let dv = egui::DragValue::new(&mut depth).range(0.001..=l.thickness.max(0.001)).speed(0.001).max_decimals(4).suffix(" µm etch");
-                        if ui
-                            .add_sized([96.0, 18.0], dv)
-                            .on_hover_text("Depth of the sloped step from the top. The rest of the thickness stays a vertical foot. Full thickness slopes the whole body.")
-                            .changed()
-                        {
-                            l.etch_depth_um = if depth < l.thickness - 1e-6 { Some(depth) } else { None };
-                            restack = Some(i);
-                        }
-                    });
-                }
             }
             let k = d.s.scene.tech.layers.iter().enumerate().filter(|(i, l)| present[*i] && l.kind == Kind::Marker).count();
             if k > 0 {
@@ -987,54 +1004,28 @@ impl App {
         let (center, scale) = (d.center, d.scale);
         let to_screen = |w: (f64, f64)| mid + Vec2::new(((w.0 - center.0) * scale) as f32, (-(w.1 - center.1) * scale) as f32);
 
-        let cutting = self.tool == Tool::Cut || ui.input(|i| i.modifiers.shift);
-        let near = |p: Pos2| {
-            let (a, b) = (to_screen(d.cut[0]), to_screen(d.cut[1]));
-            if p.distance(a) < 12.0 {
-                Grab::Start
-            } else if p.distance(b) < 12.0 {
-                Grab::End
-            } else if seg_dist(p, a, b) < 7.0 {
-                Grab::Whole
-            } else {
-                Grab::New
-            }
-        };
-        if resp.drag_started_by(egui::PointerButton::Primary) && cutting {
+        // One mode: the cut line and its ends can always be dragged, Shift-drag draws a new
+        // line, any other drag pans and a click lists the shapes under the pointer.
+        let shift = ui.input(|i| i.modifiers.shift);
+        let (ca, cb) = (to_screen(d.cut[0]), to_screen(d.cut[1]));
+        if resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(p) = ui.input(|i| i.pointer.press_origin()) {
-                let g = near(p);
-                if let Grab::New = g {
-                    let w = to_world(p, center, scale);
-                    d.set_cut(w, w);
-                }
-                d.grab = Some(g);
+                d.grab = match grab_at(p, ca, cb) {
+                    Grab::New if !shift => None,
+                    Grab::New => {
+                        let w = to_world(p, center, scale);
+                        d.set_cut(w, w);
+                        Some(Grab::New)
+                    }
+                    g => Some(g),
+                };
             }
         }
         if resp.dragged() {
             let delta = resp.drag_delta();
+            let snap = !ui.input(|i| i.modifiers.command);
             match (d.grab, resp.interact_pointer_pos()) {
-                (Some(Grab::Whole), _) => {
-                    let m = |p: (f64, f64)| (p.0 + delta.x as f64 / scale, p.1 - delta.y as f64 / scale);
-                    d.cut = d.cut.map(m);
-                }
-                (Some(g), Some(p)) => {
-                    let mut w = to_world(p, center, scale);
-                    let fixed = if matches!(g, Grab::Start) { d.cut[1] } else { d.cut[0] };
-                    // Snap to horizontal or vertical when close, unless Ctrl is held.
-                    if !ui.input(|i| i.modifiers.command) {
-                        let (dx, dy) = ((w.0 - fixed.0).abs(), (w.1 - fixed.1).abs());
-                        if dy < dx * 0.04 {
-                            w.1 = fixed.1;
-                        } else if dx < dy * 0.04 {
-                            w.0 = fixed.0;
-                        }
-                    }
-                    if matches!(g, Grab::Start) {
-                        d.set_cut(w, fixed);
-                    } else {
-                        d.set_cut(fixed, w);
-                    }
-                }
+                (Some(g), Some(p)) => drag_cut(d, g, to_world(p, center, scale), (delta.x as f64 / scale, -delta.y as f64 / scale), snap),
                 _ => {
                     let c = (center.0 - delta.x as f64 / scale, center.1 + delta.y as f64 / scale);
                     d.center = (c.0.clamp(e.x0, e.x1), c.1.clamp(e.y0, e.y1));
@@ -1042,13 +1033,18 @@ impl App {
                 }
             }
         }
+        if let (Some(p), None) = (resp.hover_pos(), d.grab) {
+            ui.ctx().set_cursor_icon(match grab_at(p, ca, cb) {
+                Grab::Whole => egui::CursorIcon::Grab,
+                Grab::Start | Grab::End => egui::CursorIcon::Move,
+                Grab::New if shift => egui::CursorIcon::Crosshair,
+                Grab::New => egui::CursorIcon::Default,
+            });
+        }
         if resp.drag_stopped() {
             d.grab = None;
         }
-        if cutting && resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if self.tool == Tool::Inspect && resp.clicked() {
+        if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let w = to_world(p, center, scale);
                 let q = d.s.query(Rect::new(w.0, w.1, w.0, w.1), d.s.scene.visible_mask(true), 100);
@@ -1088,8 +1084,15 @@ impl App {
             let w = to_world(p, center, scale);
             tag(&paint, rect.right_bottom() - Vec2::new(8.0, 8.0), Align2::RIGHT_BOTTOM, &format!("{:.3}, {:.3} µm", w.0 * dbu, w.1 * dbu));
         }
-        if self.tool == Tool::Inspect && !d.picked.is_empty() {
-            tag(&paint, rect.left_top() + Vec2::new(8.0, 28.0), Align2::LEFT_TOP, &d.picked.join("\n"));
+        if !d.picked.is_empty() {
+            tag(&paint, rect.left_top() + Vec2::new(8.0, 28.0), Align2::LEFT_TOP, &format!("{}\nEsc to close", d.picked.join("\n")));
+        } else if resp.hovered() && d.grab.is_none() {
+            tag(
+                &paint,
+                rect.left_bottom() + Vec2::new(8.0, -8.0),
+                Align2::LEFT_BOTTOM,
+                "Drag to pan · drag the yellow line or its ends to move the cut · Shift-drag for a new cut · click to list shapes",
+            );
         }
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "Top");
     }
@@ -1609,12 +1612,10 @@ impl App {
         }
         use egui::Key;
         let hit = |k| ctx.input(|i| i.key_pressed(k) && i.modifiers.is_none());
-        for (k, t) in [(Key::V, Tool::Pan), (Key::C, Tool::Cut), (Key::I, Tool::Inspect)] {
-            if hit(k) {
-                self.tool = t;
-            }
-        }
         if let Some(d) = &mut self.doc {
+            if hit(Key::Escape) {
+                d.picked.clear();
+            }
             if hit(Key::F) {
                 d.reset_view();
             }
@@ -1733,5 +1734,82 @@ fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
             paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand2(Vec2::new(3.0, 1.0)), 3.0, Color32::from_black_alpha(150));
             paint.galley(at, g, text);
         }
+    }
+}
+
+/// Sidewall angle and etch depth of one layer, behind a small menu so that the layer list
+/// stays one line per layer. The button shows the angle when it is not vertical.
+/// Returns whether anything changed.
+fn sidewall_menu(ui: &mut egui::Ui, l: &mut litho_core::tech::Layer) -> bool {
+    let mut changed = false;
+    let label = if l.sidewall_deg != 0.0 || l.etch_depth_um.is_some() { format!("{:.0}°", l.sidewall_deg) } else { "…".into() };
+    let b = egui::Button::new(egui::RichText::new(label).small()).min_size(Vec2::new(26.0, 18.0));
+    egui::containers::menu::MenuButton::from_button(b).ui(ui, |ui| {
+        ui.label(egui::RichText::new(&l.name).strong());
+        egui::Grid::new("sidewall").num_columns(2).show(ui, |ui| {
+            ui.label("Sidewall angle");
+            let sw = egui::DragValue::new(&mut l.sidewall_deg).range(-79.9..=79.9).speed(0.1).max_decimals(2).suffix("°");
+            changed |= ui
+                .add(sw)
+                .on_hover_text("From vertical. 0 is vertical. A positive angle insets the top; the drawn polygon is the bottom face.")
+                .changed();
+            ui.end_row();
+            ui.label("Etch depth");
+            let mut depth = l.etch_depth_um.unwrap_or(l.thickness);
+            let dv = egui::DragValue::new(&mut depth).range(0.001..=l.thickness.max(0.001)).speed(0.001).max_decimals(4).suffix(" µm");
+            if ui
+                .add(dv)
+                .on_hover_text("Depth of the sloped step from the top. The rest of the thickness stays a vertical foot. Full thickness slopes the whole body.")
+                .changed()
+            {
+                l.etch_depth_um = if depth < l.thickness - 1e-6 { Some(depth) } else { None };
+                changed = true;
+            }
+            ui.end_row();
+        });
+        if ui.button("Vertical walls").clicked() {
+            l.sidewall_deg = 0.0;
+            l.etch_depth_um = None;
+            changed = true;
+        }
+    })
+    .0
+    .on_hover_text("Sidewall angle and etch depth");
+    changed
+}
+
+/// What a press at `p` takes hold of, given the cut line's ends on screen.
+fn grab_at(p: Pos2, a: Pos2, b: Pos2) -> Grab {
+    if p.distance(a) < 12.0 {
+        Grab::Start
+    } else if p.distance(b) < 12.0 {
+        Grab::End
+    } else if seg_dist(p, a, b) < 7.0 {
+        Grab::Whole
+    } else {
+        Grab::New
+    }
+}
+
+/// Moves the cut line: the whole line by `delta`, or one end to `w`. A new line moves its
+/// end. Ends snap to horizontal or vertical when close, if `snap`.
+fn drag_cut(d: &mut Doc, g: Grab, mut w: (f64, f64), delta: (f64, f64), snap: bool) {
+    if let Grab::Whole = g {
+        d.cut = d.cut.map(|p| (p.0 + delta.0, p.1 + delta.1));
+        return;
+    }
+    let fixed = if matches!(g, Grab::Start) { d.cut[1] } else { d.cut[0] };
+    if snap {
+        let (dx, dy) = ((w.0 - fixed.0).abs(), (w.1 - fixed.1).abs());
+        if dy < dx * 0.04 {
+            w.1 = fixed.1;
+        } else if dx < dy * 0.04 {
+            w.0 = fixed.0;
+        }
+    }
+    if matches!(g, Grab::Start) {
+        d.set_cut(w, fixed);
+    } else {
+        d.set_cut(fixed, w);
     }
 }
