@@ -272,6 +272,9 @@ impl Session {
                 if !l.kind.flat() {
                     j["thickness_um"] = json!(l.thickness);
                     j["z_um"] = json!([r(s.z0), r(s.z1)]);
+                    j["sidewall_deg"] = json!(l.sidewall_deg);
+                    j["etch_depth_um"] = json!(l.etch_depth_um);
+                    j["slope_from_um"] = json!(r(s.slope_from));
                 }
                 j
             })

@@ -84,11 +84,7 @@ impl Raster<'_> {
             .iter()
             .map(|p| {
                 let iz = 1.0 / p.dot(self.basis.2);
-                [
-                    self.w as f64 * 0.5 + p.dot(self.basis.0) * iz * self.focal,
-                    self.h as f64 * 0.5 - p.dot(self.basis.1) * iz * self.focal,
-                    iz,
-                ]
+                [self.w as f64 * 0.5 + p.dot(self.basis.0) * iz * self.focal, self.h as f64 * 0.5 - p.dot(self.basis.1) * iz * self.focal, iz]
             })
             .collect();
         for i in 1..s.len() - 1 {
@@ -206,7 +202,10 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
         .map(|[p, q]| {
             let d = DVec3::new(q.0 - p.0, q.1 - p.1, 0.0).normalize();
             let n = DVec3::new(-d.y, d.x, 0.0);
-            Plane { n, w: -n.dot(DVec3::new(p.0 * dbu, p.1 * dbu, 0.0)) }
+            Plane {
+                n,
+                w: -n.dot(DVec3::new(p.0 * dbu, p.1 * dbu, 0.0)),
+            }
         })
         .collect();
 
@@ -215,8 +214,7 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
     let mut keys: Vec<(usize, usize)> = items.chunks.iter().map(|c| (c.0, c.1)).collect();
     keys.sort_unstable();
     keys.dedup();
-    let meshes: HashMap<(usize, usize), Mesh> =
-        keys.into_par_iter().map(|k| (k, chunk_mesh(sc, k.0, k.1))).collect();
+    let meshes: HashMap<(usize, usize), Mesh> = keys.into_par_iter().map(|k| (k, chunk_mesh(sc, k.0, k.1))).collect();
 
     let buf: Vec<AtomicU64> = (0..w * h).into_par_iter().map(|_| AtomicU64::new(FAR)).collect();
     let basis = o.camera.basis();
@@ -248,7 +246,9 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
     };
     items.chunks.par_iter().for_each(|(c, i, xf)| {
         let ch = &sc.cells[*c].chunks[*i];
-        let Some(clips) = active(&xf.rect(&ch.bbox)) else { return };
+        let Some(clips) = active(&xf.rect(&ch.bbox)) else {
+            return;
+        };
         let m = &meshes[&(*c, *i)];
         let flip = xf.det() < 0.0;
         for p in &m.parts {
@@ -257,11 +257,19 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
             }
             let s = &sc.solids[p.solid as usize];
             let (rgb, alpha) = (sc.tech.rgb(s.layer), sc.tech.alpha_in(s.layer, o.translucent));
-            for t in m.idx[p.all.start as usize..p.all.end as usize].chunks_exact(3) {
+            let end = if s.foot_degenerate() { p.foot } else { p.all.end };
+            let run = s.run_dbu(dbu);
+            for t in m.idx[p.all.start as usize..end as usize].chunks_exact(3) {
                 let v = [t[0], t[1], t[2]].map(|k| {
                     let v = &m.verts[k as usize];
-                    let (x, y) = xf.apply(v.x as f64, v.y as f64);
-                    DVec3::new(x * dbu, y * dbu, if v.top { s.z1 } else { s.z0 } * zs)
+                    let applied = if run > 0.0 { run.min(v.limit as f64) } else { run };
+                    let (x, y) = xf.apply(v.x as f64 + v.ix as f64 * applied, v.y as f64 + v.iy as f64 * applied);
+                    let z = match v.role {
+                        crate::mesh::ROLE_TOP => s.z1,
+                        crate::mesh::ROLE_KNEE => s.slope_from,
+                        _ => s.z0,
+                    };
+                    DVec3::new(x * dbu, y * dbu, z * zs)
                 });
                 let mut n = (v[1] - v[0]).cross(v[2] - v[0]);
                 if flip {
@@ -283,16 +291,14 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
 
     // Section faces on the cut planes, each clipped by the other planes.
     let px_per_dbu = ras.focal / o.camera.distance * dbu;
-    let faces: Vec<Section> =
-        cuts.par_iter().map(|[p, q]| section::cut(sc, *p, *q, o.mask, Some(px_per_dbu))).collect();
-    let quad = |s: &Section, t0: f64, t1: f64, z0: f64, z1: f64| {
+    let faces: Vec<Section> = cuts.par_iter().map(|[p, q]| section::cut(sc, *p, *q, o.mask, Some(px_per_dbu))).collect();
+    let band = |s: &Section, t0: f64, t1: f64, z0: f64, z1: f64, t0_top: f64, t1_top: f64| {
         let d = [(s.to[0] - s.from[0]) / s.length, (s.to[1] - s.from[1]) / s.length];
         let p = |t: f64, z: f64| DVec3::new(s.from[0] + d[0] * t, s.from[1] + d[1] * t, z * zs);
-        [p(t0, z0), p(t1, z0), p(t1, z1), p(t0, z1)]
+        [p(t0, z0), p(t1, z0), p(t1_top, z1), p(t0_top, z1)]
     };
-    let others = |i: usize| -> Vec<Plane> {
-        planes.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| *p).collect()
-    };
+    let quad = |s: &Section, b: &section::Slab| band(s, b.t0, b.t1, b.z0, b.z1, b.t0_top, b.t1_top);
+    let others = |i: usize| -> Vec<Plane> { planes.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| *p).collect() };
     for (i, s) in faces.iter().enumerate() {
         if planes[i].n.dot(ras.eye) + planes[i].w > 0.0 {
             continue; // seen from behind
@@ -301,7 +307,7 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
         // Later bodies paint over earlier ones, so nudge them towards the viewer.
         s.slabs.par_iter().for_each(|b| {
             let n = planes[i].n * (b.solid as f64 * -1e-6 * o.camera.distance);
-            let q = quad(s, b.t0, b.t1, b.z0, b.z1).map(|p| p + n);
+            let q = quad(s, b).map(|p| p + n);
             let rgb = sc.tech.rgb(sc.solids[b.solid].layer);
             ras.poly(&q, shade(rgb, -planes[i].n, ras.basis.2), 1.0, &clips);
         });
@@ -324,29 +330,38 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
         // Silicon below, then the isolation that fills the trenches.
         let trench = if o.translucent { 0.35 } else { 0.9 };
         for (z0, z1, rgb, alpha) in [(zr.0, -sc.tech.sti(), SILICON, 0.42), (-sc.tech.sti(), 0.0, STI, trench)] {
-        buf.par_iter().for_each(|v| v.store(FAR, Relaxed));
-        let cut_only: Vec<Plane> = if o.cut.is_some() { vec![*planes.last().unwrap()] } else { vec![] };
-        draw_box(&ras, &region.scale(dbu), z0 * zs, z1 * zs, rgb, 1.0, &cut_only);
-        if o.cut.is_some() && planes[cuts.len() - 1].n.dot(ras.eye) + planes[cuts.len() - 1].w <= 0.0 {
-            let mut clips = others(cuts.len() - 1);
-            clips.extend(sides(&region).iter().map(|[p, q]| {
-                let d = DVec3::new(q.0 - p.0, q.1 - p.1, 0.0).normalize_or_zero();
-                let n = DVec3::new(-d.y, d.x, 0.0);
-                Plane { n, w: -n.dot(DVec3::new(p.0 * dbu, p.1 * dbu, 0.0)) }
-            }));
-            let s = &faces[cuts.len() - 1];
-            ras.poly(&quad(s, 0.0, s.length, z0, z1), shade(rgb, -planes[cuts.len() - 1].n, ras.basis.2), 1.0, &clips);
-        }
-        img.px.par_iter_mut().zip(&solid).zip(&buf).for_each(|((p, s), b)| {
-            let b = b.load(Relaxed);
-            if b == FAR {
-                return;
+            buf.par_iter().for_each(|v| v.store(FAR, Relaxed));
+            let cut_only: Vec<Plane> = if o.cut.is_some() { vec![*planes.last().unwrap()] } else { vec![] };
+            draw_box(&ras, &region.scale(dbu), z0 * zs, z1 * zs, rgb, 1.0, &cut_only);
+            if o.cut.is_some() && planes[cuts.len() - 1].n.dot(ras.eye) + planes[cuts.len() - 1].w <= 0.0 {
+                let mut clips = others(cuts.len() - 1);
+                clips.extend(sides(&region).iter().map(|[p, q]| {
+                    let d = DVec3::new(q.0 - p.0, q.1 - p.1, 0.0).normalize_or_zero();
+                    let n = DVec3::new(-d.y, d.x, 0.0);
+                    Plane {
+                        n,
+                        w: -n.dot(DVec3::new(p.0 * dbu, p.1 * dbu, 0.0)),
+                    }
+                }));
+                let s = &faces[cuts.len() - 1];
+                ras.poly(&band(s, 0.0, s.length, z0, z1, 0.0, s.length), shade(rgb, -planes[cuts.len() - 1].n, ras.basis.2), 1.0, &clips);
             }
-            let z = |v: u64| if v == FAR { 0.0 } else { f32::from_bits(!((v >> 32) as u32)) };
-            if z(b) > z(*s) * 1.0003 {
-                *p = crate::image::mix(*p, [(b >> 16) as u8, (b >> 8) as u8, b as u8], alpha);
-            }
-        });
+            img.px.par_iter_mut().zip(&solid).zip(&buf).for_each(|((p, s), b)| {
+                let b = b.load(Relaxed);
+                if b == FAR {
+                    return;
+                }
+                let z = |v: u64| {
+                    if v == FAR {
+                        0.0
+                    } else {
+                        f32::from_bits(!((v >> 32) as u32))
+                    }
+                };
+                if z(b) > z(*s) * 1.0003 {
+                    *p = crate::image::mix(*p, [(b >> 16) as u8, (b >> 8) as u8, b as u8], alpha);
+                }
+            });
         }
     }
     img.shrink(aa)
