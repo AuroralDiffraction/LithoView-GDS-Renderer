@@ -594,6 +594,13 @@ mod tests {
         let all = u64::MAX;
         let lo = s.scene.z_range(all).0;
         assert_eq!(s.scene.tech.die_thickness, crate::tech::die());
+        // By default the die is a thin slab: a share of the layout size, under the wells.
+        assert!(!s.scene.tech.die_to_scale);
+        let e = s.scene.extent();
+        let thin = (crate::scene::THIN_DIE * e.w().max(e.h()) * s.scene.dbu()).max(1.0).min(crate::tech::die());
+        assert!(thin < crate::tech::die());
+        assert!((s.scene.die_bottom(all, 1.0) - (lo - (thin + lo).max(0.0))).abs() < 1e-9);
+        s.scene.tech.die_to_scale = true;
         // The bulk below the wells is not exaggerated, so the die is thickness deep plus the
         // exaggerated part above it.
         assert!((s.scene.die_bottom(all, 1.0) + crate::tech::die()).abs() < 1e-9);

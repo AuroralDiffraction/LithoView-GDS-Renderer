@@ -149,7 +149,7 @@ Layers without a place in the stack are drawn in the top view only.
 
 ### Die thickness
 
-The silicon ends at the back of the die, 300 µm below the surface by default, a typical die after back grinding (whole wafers are 725 to 775 µm). Change it with `--thickness die=100` (also `wafer=`), `"die_thickness"` in a stack file, *3D options > Die thickness* in the viewer, or the field under *Silicon substrate* in exported HTML. Down to just below the wells the silicon follows the Z exaggeration; the bulk underneath is drawn true to size, so a thick die does not dwarf an exaggerated stack. Mesh exports include the die with `--substrate`.
+By default the silicon is a thin slab under the wells, 4 % of the layout size deep, which keeps 3D views tidy. Turn on *Die to scale* (*3D options* in the viewer, under *Silicon substrate* in exported HTML, `--die-to-scale` on the command line, `"die_to_scale": true` in a stack file) to end it at the back of the die instead: 300 µm below the surface by default, a typical die after back grinding (whole wafers are 725 to 775 µm). Change the thickness with `--thickness die=100` (also `wafer=`), `"die_thickness"` in a stack file, or the field next to the option. Down to just below the wells the silicon follows the Z exaggeration; the bulk underneath is drawn true to size, so a thick die does not dwarf an exaggerated stack. Mesh exports include the die with `--substrate`.
 
 ### Colours
 
