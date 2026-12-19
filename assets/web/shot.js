@@ -128,9 +128,9 @@ vec3 top(vec3 N, vec3 V, vec3 R, float cosv) {
   vec4 v0 = texture2D(uVis0, f), v1 = texture2D(uVis1, f), v2 = texture2D(uVis2, f);
   // As iridescence() in shot.rs: a rainbow colour running through the spectrum with angle,
   // film clouds and position.
-  float phase = 0.3 + 2.4 * (1.0 - cosv) + 3.0 * off + 1.1 * (f.x + 0.5 * f.y);
-  vec3 iriS = spectral(400.0 + 280.0 * fract(phase));
-  vec3 iri = min(iriS / (dot(iriS, vec3(0.2126, 0.7152, 0.0722)) + 0.04), 2.5);
+  float phase = 0.3 + 2.0 * (1.0 - cosv) + 2.0 * off + 0.6 * (f.x + 0.5 * f.y);
+  vec3 iriS = 0.5 + 0.5 * cos(6.2831853 * (phase + vec3(0.0, 1.0 / 3.0, 2.0 / 3.0)));
+  vec3 iri = iriS / (dot(iriS, vec3(0.2126, 0.7152, 0.0722)) + 0.05);
   vec3 dark = vec3(0.0), metalRgb = vec3(0.0); float used = 0.0, metal = 0.0;
   for (int i = 0; i < 12; i++) {
     if (i >= uLayers) break;

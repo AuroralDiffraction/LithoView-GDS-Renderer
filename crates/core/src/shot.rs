@@ -393,12 +393,12 @@ pub fn rgb_weights() -> Vec<[f64; 3]> {
 /// The rainbow colour of metal seen at `cos_v`, with the film offset `off` (um) and the
 /// position on the die shifting it: brightness about 1, fully saturated.
 pub fn iridescence(cos_v: f64, off: f64, fx: f64, fy: f64) -> [f64; 3] {
-    let phase = 0.3 + 2.4 * (1.0 - cos_v) + 3.0 * off + 1.1 * (fx + 0.5 * fy);
-    let nm = 400.0 + 280.0 * (phase - phase.floor());
-    let s = spectral(nm);
+    let phase = 0.3 + 2.0 * (1.0 - cos_v) + 2.0 * off + 0.6 * (fx + 0.5 * fy);
+    // A seamless hue wheel, so no edge where the colour wraps round.
+    let tau = std::f64::consts::TAU;
+    let s = [0.0, 1.0 / 3.0, 2.0 / 3.0].map(|o: f64| 0.5 + 0.5 * (tau * (phase + o)).cos());
     let l = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
-    let k = 1.0 / (l + 0.04);
-    s.map(|v| (v * k).min(2.5))
+    s.map(|v| v / (l + 0.05))
 }
 
 pub fn spectral(nm: f64) -> [f64; 3] {
@@ -508,12 +508,12 @@ pub const SHEEN: f64 = 0.7;
 pub const GLOSS: f64 = 0.6;
 pub const MATTE: f64 = 0.015;
 /// Share of the rainbow colour in metal reflections.
-pub const IRIDESCENCE: f64 = 0.5;
+pub const IRIDESCENCE: f64 = 0.3;
 /// Size of the lights in sharp reflections, relative to their size elsewhere.
 pub const HIGHLIGHT: f64 = 0.3;
 /// Soft sheen of metal.
 pub const SATIN: f64 = 0.6;
-pub const RAINBOW: f64 = 1.0;
+pub const RAINBOW: f64 = 0.6;
 /// Range of grating pitches, um.
 pub const PITCH: [f64; 2] = [0.8, 8.0];
 
