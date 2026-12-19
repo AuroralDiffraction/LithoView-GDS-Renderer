@@ -631,7 +631,8 @@ impl Gpu {
         if f.substrate {
             // The p-well covers the silicon and has the same sides, so leave those out:
             // coinciding surfaces flicker.
-            let well = sc.solids.iter().enumerate().find(|(i, s)| mask >> i & 1 == 1 && s.part == Part::Body && sc.tech.layers[s.layer].id == "pwell");
+            // Exploded, the wells have risen and the silicon shows its own top.
+            let well = sc.solids.iter().enumerate().find(|(i, s)| mask >> i & 1 == 1 && s.part == Part::Body && sc.tech.layers[s.layer].id == "pwell" && sc.explode <= 0.0);
             let top = well.map_or(sti, |(_, w)| w.z0 * zs);
             wall(deep, top, SILICON, 105, 105);
             tops.push((deep, SILICON, 105));
@@ -650,7 +651,7 @@ impl Gpu {
         // Exploded view: a faint sheet under each layer, a little larger than the layout,
         // and a hair below the layer so that the two do not flicker.
         let m = PLANE_MARGIN * (b - a).max(d - c);
-        for (_, z) in sc.layer_planes(mask) {
+        for z in sc.layer_planes(mask).iter().map(|p| p.z) {
             let z = z * zs - f.camera.distance * 2e-4;
             let at = |x, y| DVec3::new(x, y, z);
             quad([at(a - m, c - m), at(b + m, c - m), at(b + m, d + m), at(a - m, d + m)], PLANE, 16, 16, DVec3::Z);

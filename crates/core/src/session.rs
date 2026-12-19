@@ -516,29 +516,39 @@ mod tests {
     }
 
     #[test]
-    fn explode_lifts_only_the_back_end() {
+    fn explode_lifts_groups_in_order() {
+        use crate::tech::Lift;
         let mut s = demo(4, 4);
         let flat = s.scene.solids.clone();
         let tech = s.scene.tech.clone();
         let e = s.scene.extent();
-        let top = e.w().max(e.h()) * s.scene.dbu();
+        let spread = e.w().max(e.h()) * s.scene.dbu();
         s.scene.explode = 1.0;
         s.scene.restack();
-        let mut lifts = vec![];
+        let order = tech.lifts(&flat);
+        assert_eq!(&order[..2], &[Lift::Wells, Lift::Devices], "wells, then transistors, then the back end");
+        let mut lift_of_group = std::collections::HashMap::new();
         for (a, b) in flat.iter().zip(&s.scene.solids) {
             let lift = b.z0 - a.z0;
-            assert!((b.z1 - a.z1 - lift).abs() < 1e-9 && (b.slope_from - a.slope_from - lift).abs() < 1e-9, "a body keeps its height");
-            if a.z1 <= 0.0 {
-                assert_eq!(lift, 0.0, "{} is in the silicon and stays", tech.layers[a.layer].id);
-            } else {
-                assert!(lift > 0.0, "{} rises", tech.layers[a.layer].id);
-                lifts.push((a.layer, lift));
+            let id = &tech.layers[a.layer].id;
+            assert!((b.z1 - a.z1 - lift).abs() < 1e-9 && (b.slope_from - a.slope_from - lift).abs() < 1e-9, "{id} keeps its shape");
+            match tech.lift(a.layer) {
+                None => assert_eq!(lift, 0.0, "{id} stays"),
+                Some(g) => {
+                    // Every body of a group rises by the same amount: devices stay whole.
+                    let first = *lift_of_group.entry(g).or_insert(lift);
+                    assert!((first - lift).abs() < 1e-9, "{id} moves with its group");
+                }
             }
         }
-        // One step per layer, in stack order, up to the layout size for explode = 1.
-        lifts.sort_by(|x, y| x.0.cmp(&y.0));
-        assert!(lifts.windows(2).all(|w| if w[0].0 == w[1].0 { (w[0].1 - w[1].1).abs() < 1e-9 } else { w[1].1 > w[0].1 }));
-        assert!((lifts.last().unwrap().1 - top).abs() < 1e-9);
+        let rise: Vec<f64> = order.iter().map(|g| lift_of_group[g]).collect();
+        assert!(rise.windows(2).all(|w| w[1] > w[0]), "each group above the last");
+        assert!((rise.last().unwrap() - spread).abs() < 1e-9);
+        // Poly and source/drain are one group.
+        assert_eq!(tech.lift(tech.index("poly").unwrap()), tech.lift(tech.index("n_sd").unwrap()));
+        let planes = s.scene.layer_planes(u64::MAX);
+        assert_eq!(planes[0].short, "wells");
+        assert_eq!(planes[1].short, "devices");
         s.scene.explode = 0.0;
         s.scene.restack();
         assert!(flat.iter().zip(&s.scene.solids).all(|(a, b)| a.z0 == b.z0 && a.z1 == b.z1));

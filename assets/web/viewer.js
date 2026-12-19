@@ -21,6 +21,17 @@ let layoutSize = 0; // set once the layout is read; until then nothing is explod
 let solids = [];
 function thick(kind) { return Math.max(...tech.layers.filter(l => l.kind === kind).map(l => l.thickness), -Infinity); }
 function sti() { const t = thick('active'); return t > 0 ? t : 0.3; }
+// The group a layer rises with in the exploded view, or null where it stays.
+function liftOf(i) {
+  const k = tech.layers[i].kind;
+  if (k === 'well' || k === 'deep_well') return 'wells';
+  if (k === 'diffusion' || k === 'channel' || k === 'gate_oxide' || k === 'poly') return 'devices';
+  return ['contact', 'metal', 'via', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
+}
+function lifts(list) {
+  const has = g => list.some(q => q.z1 > q.z0 && liftOf(q.layer) === g);
+  return [...['wells', 'devices'].filter(has), ...tech.layers.map((_, i) => 'layer' + i).filter(has)];
+}
 function stack() {
   const out = [], S = sti(), well = t => Math.max(t, S + 0.05);
   const wd = thick('well') > 0 ? well(thick('well')) : S;
@@ -60,14 +71,12 @@ function stack() {
       default: push(0, 0);
     }
   });
-  // Exploded view: every layer above the silicon rises by one gap per layer, in stack order.
+  // Exploded view: groups rise one gap above the last, as Tech::explode does: wells, then
+  // the transistors (poly, oxide, channels, diffusion, taps) in one piece, then the back end.
   const spread = explode * layoutSize;
   if (spread > 0) {
-    const above = new Set(['gate_oxide', 'poly', 'contact', 'metal', 'via', 'mim', 'pad']), rank = [];
-    let n = 0;
-    tech.layers.forEach((l, i) => { if (above.has(l.kind) && out.some(q => q.layer === i && q.z1 > q.z0)) rank[i] = ++n; });
-    const gap = spread / Math.max(n, 1);
-    for (const q of out) if (rank[q.layer]) { const d = gap * rank[q.layer]; q.z0 += d; q.z1 += d; q.slopeFrom += d; }
+    const order = lifts(out), gap = spread / Math.max(order.length, 1);
+    for (const q of out) { const r = order.indexOf(liftOf(q.layer)); if (r >= 0) { const d = gap * (r + 1); q.z0 += d; q.z1 += d; q.slopeFrom += d; } }
   }
   solids = out;
 }
@@ -310,22 +319,24 @@ function layerPlanes() {
   planeLabels.replaceChildren();
   planeList = [];
   if (!(explode > 0)) return;
-  const kinds = new Set(['poly', 'contact', 'metal', 'via', 'mim', 'pad']), lo = new Map();
+  const lo = new Map(); // group -> [bottom, a layer of it]
   for (const s of usedSolids) {
-    const q = solids[s];
-    if (!shown(s) || q.z1 <= q.z0 || q.z1 <= 0 || !kinds.has(tech.layers[q.layer].kind)) continue;
-    lo.set(q.layer, Math.min(lo.get(q.layer) ?? Infinity, q.z0));
+    const q = solids[s], g = liftOf(q.layer);
+    if (!shown(s) || q.z1 <= q.z0 || !g) continue;
+    lo.set(g, [Math.min(lo.get(g)?.[0] ?? Infinity, q.z0), q.layer]);
   }
+  const names = { wells: ['Wells', 'wells'], devices: ['Transistors (poly, diffusion, taps)', 'devices'] };
   const m = 0.04 * size, x0 = (B[0] - cx) * dbu - m, y0 = (B[1] - cy) * dbu - m, x1 = (B[2] - cx) * dbu + m, y1 = (B[3] - cy) * dbu + m;
-  for (const [layer, z] of [...lo].sort((a, b) => b[1] - a[1])) {
+  for (const [g, [z, layer]] of [...lo].sort((a, b) => b[1][0] - a[1][0])) {
+    const [full, short] = names[g] || [tech.layers[layer].name, tech.layers[layer].id];
     const zz = z - 0.002 / state.z, corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => new THREE.Vector3(x, y, zz));
     const sheet = new THREE.Mesh(new THREE.BufferGeometry().setFromPoints([0, 1, 2, 0, 2, 3].map(i => corners[i])), planeMat);
     const edge = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(corners), edgeMat);
     for (const o of [sheet, edge]) { o.frustumCulled = false; o.renderOrder = 20; planeGroup.add(o); }
     const label = document.createElement('span');
-    label.textContent = tech.layers[layer].name;
+    label.textContent = full;
     planeLabels.append(label);
-    planeList.push({ corners, label, full: tech.layers[layer].name, short: tech.layers[layer].id });
+    planeList.push({ corners, label, full, short });
   }
 }
 // Names in one column right of the planes, each joined to its plane's right corner by a
@@ -1132,7 +1143,8 @@ function restyle() {
   const x0 = (B[0] - cx) * dbu, y0 = (B[1] - cy) * dbu, x1 = -x0, y1 = -y0, S = -sti() * state.z, lo = dieBottom();
   // The p-well covers the silicon and has the same sides, so leave those out:
   // coinciding surfaces flicker.
-  const well = solids.findIndex((q, s) => !q.part && shown(s) && usedSolids.includes(s) && tech.layers[q.layer].id === 'pwell'), hi = well < 0 ? S : solids[well].z0 * state.z;
+  // Exploded, the wells have risen and the silicon shows its own top.
+  const well = explode > 0 ? -1 : solids.findIndex((q, s) => !q.part && shown(s) && usedSolids.includes(s) && tech.layers[q.layer].id === 'pwell'), hi = well < 0 ? S : solids[well].z0 * state.z;
   const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
   const wall = (P, C, z0, z1, a0, a1) => corners.forEach((p, i) => {
     const q = corners[(i + 1) % 4], k = i % 2 ? 0.75 : 1, v = [[...p, z0, a0], [...q, z0, a0], [...q, z1, a1], [...p, z1, a1]];

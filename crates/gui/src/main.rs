@@ -1690,7 +1690,7 @@ fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
         let font = egui::FontId::proportional(12.0);
         // Outlines, and each plane's right corner on screen.
         let mut corners = vec![];
-        for &(layer, z) in planes.iter().rev() {
+        for (k, z) in planes.iter().map(|p| p.z).enumerate().rev() {
             let z = z * cam.z_scale;
             let pts: Vec<Pos2> = [(e.x0 - m, e.y0 - m), (e.x1 + m, e.y0 - m), (e.x1 + m, e.y1 + m), (e.x0 - m, e.y1 + m)]
                 .iter()
@@ -1702,16 +1702,15 @@ fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
             let mut ring = pts.clone();
             ring.push(pts[0]);
             paint.add(egui::Shape::line(ring, line));
-            corners.push((layer, pts.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap()));
+            corners.push((k, pts.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap()));
         }
         if corners.is_empty() {
             return;
         }
         // Names in one column right of the planes, joined to the corners by leader lines,
         // so that they never sit on the layout. Short names when the full ones do not fit.
-        let layers = &d.s.scene.tech.layers;
         let width = |short: bool| {
-            corners.iter().map(|(l, _)| paint.layout_no_wrap(if short { layers[*l].id.clone() } else { layers[*l].name.clone() }, font.clone(), text).size().x).fold(0.0, f32::max)
+            corners.iter().map(|(k, _)| paint.layout_no_wrap(if short { planes[*k].short.clone() } else { planes[*k].name.clone() }, font.clone(), text).size().x).fold(0.0, f32::max)
         };
         let mut col = corners.iter().map(|c| c.1.x).fold(f32::MIN, f32::max) + 16.0;
         let short = col + width(false) > rect.right() - 6.0;
@@ -1720,12 +1719,12 @@ fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
         }
         // Top layer first, so that where names would collide the upper one wins.
         let mut taken: Vec<f32> = vec![];
-        for (layer, c) in corners {
+        for (k, c) in corners {
             if !rect.y_range().contains(c.y) || taken.iter().any(|y| (y - c.y).abs() < 15.0) {
                 continue;
             }
             taken.push(c.y);
-            let name = if short { layers[layer].id.clone() } else { layers[layer].name.clone() };
+            let name = if short { planes[k].short.clone() } else { planes[k].name.clone() };
             let g = paint.layout_no_wrap(name, font.clone(), text);
             if col - 4.0 > c.x + 2.0 {
                 paint.line_segment([c + Vec2::new(2.0, 0.0), Pos2::new(col - 4.0, c.y)], line);

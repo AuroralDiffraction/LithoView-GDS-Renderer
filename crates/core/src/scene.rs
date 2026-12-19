@@ -92,6 +92,17 @@ pub struct SCell {
     pub cov: Vec<Cov>,
 }
 
+/// Exploded view: the plane under one rising group of layers.
+#[derive(Clone, Debug)]
+pub struct Plane {
+    pub lift: crate::tech::Lift,
+    pub name: String,
+    /// Layer id or a short word, for narrow spaces.
+    pub short: String,
+    /// Height of its bottom, um.
+    pub z: f64,
+}
+
 #[derive(Clone)]
 pub struct Scene {
     pub lib: Arc<Library>,
@@ -221,28 +232,34 @@ impl Scene {
         }
         (lo - self.tech.substrate, hi)
     }
-    /// Exploded view: one plane per lifted layer, at the bottom of its bodies, in um and
-    /// stack order, for layers whose solids are in `mask`. Empty when not exploded. Gate
-    /// oxide is left out: it is too thin to read as a layer of its own.
-    pub fn layer_planes(&self, mask: u64) -> Vec<(usize, f64)> {
-        use crate::tech::Kind;
+    /// Exploded view: one plane per rising group, at the bottom of its bodies, in um and
+    /// from the bottom up, for groups with solids in `mask`. Empty when not exploded.
+    pub fn layer_planes(&self, mask: u64) -> Vec<Plane> {
+        use crate::tech::Lift;
         if !self.explode.is_finite() || self.explode <= 0.0 {
             return vec![];
         }
         // Only layers that the open cell uses.
         let mask = mask & self.top_cell().mask;
-        let mut out: Vec<(usize, f64)> = vec![];
+        let mut out: Vec<Plane> = vec![];
         for (i, s) in self.solids.iter().enumerate() {
-            let k = self.tech.layers[s.layer].kind;
-            if mask >> i & 1 == 0 || s.z1 <= s.z0 || s.z1 <= 0.0 || !matches!(k, Kind::Poly | Kind::Contact | Kind::Metal | Kind::Via | Kind::Mim | Kind::Pad) {
+            let Some(g) = self.tech.lift(s.layer) else { continue };
+            if mask >> i & 1 == 0 || s.z1 <= s.z0 {
                 continue;
             }
-            match out.iter_mut().find(|p| p.0 == s.layer) {
-                Some(p) => p.1 = p.1.min(s.z0),
-                None => out.push((s.layer, s.z0)),
+            match out.iter_mut().find(|p| p.lift == g) {
+                Some(p) => p.z = p.z.min(s.z0),
+                None => {
+                    let (name, short) = match g {
+                        Lift::Wells => ("Wells".to_string(), "wells".to_string()),
+                        Lift::Devices => ("Transistors (poly, diffusion, taps)".to_string(), "devices".to_string()),
+                        Lift::Layer(l) => (self.tech.layers[l].name.clone(), self.tech.layers[l].id.clone()),
+                    };
+                    out.push(Plane { lift: g, name, short, z: s.z0 });
+                }
             }
         }
-        out.sort_by(|a, b| a.1.total_cmp(&b.1));
+        out.sort_by(|a, b| a.z.total_cmp(&b.z));
         out
     }
     /// Height of the back of the die in view units. Silicon down to the bottom of
