@@ -438,6 +438,37 @@ impl Tech {
         Ok(())
     }
 
+    /// Typical sidewall angle for a kind of layer, in degrees from vertical; positive narrows
+    /// the top. Etched lines (metals, local interconnect, MiM plates, poly) taper inwards;
+    /// contacts and vias are etched holes, wider at the top, so their plugs widen upwards.
+    /// Reported ranges: etched aluminium about 85 deg ("virtually vertical", 60 to 90 by
+    /// chemistry), gate poly 85 to 90, contact and via tapers up to 88. The values are round
+    /// numbers inside those ranges, not data for any one process.
+    pub fn typical_sidewall(kind: Kind) -> f64 {
+        match kind {
+            Kind::Metal => 5.0,
+            Kind::Poly => 2.0,
+            Kind::Mim => 3.0,
+            Kind::Contact | Kind::Via => -3.0,
+            _ => 0.0,
+        }
+    }
+    /// Sets every layer to [`typical_sidewall`](Tech::typical_sidewall), sloping the whole
+    /// body. Silicon regions stay vertical.
+    pub fn typical_sidewalls(&mut self) {
+        for l in &mut self.layers {
+            l.sidewall_deg = Tech::typical_sidewall(l.kind);
+            l.etch_depth_um = None;
+        }
+    }
+    /// Vertical walls everywhere, the default.
+    pub fn vertical_sidewalls(&mut self) {
+        for l in &mut self.layers {
+            l.sidewall_deg = 0.0;
+            l.etch_depth_um = None;
+        }
+    }
+
     /// All diffusions share one junction depth and all channels one inversion depth.
     pub fn share_depth(&mut self, i: usize) {
         let (k, t) = (self.layers[i].kind, self.layers[i].thickness);
@@ -1005,6 +1036,20 @@ pub fn parse_layermap(text: &str) -> Vec<MapEntry> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn typical_sidewalls_taper_lines_and_widen_plugs() {
+        let mut t = Tech::load("sky130").unwrap();
+        t.typical_sidewalls();
+        let deg = |id: &str| t.layers[t.index(id).unwrap()].sidewall_deg;
+        assert!(deg("met1") > 0.0 && deg("poly") > 0.0, "etched lines narrow upwards");
+        assert!(deg("via1") < 0.0 && deg("contact") < 0.0, "plugs of etched holes widen upwards");
+        assert_eq!(deg("nwell"), 0.0);
+        let solids = t.solids();
+        assert!(solids.iter().all(|s| s.z1 >= s.z0));
+        t.vertical_sidewalls();
+        assert!(t.layers.iter().all(|l| l.sidewall_deg == 0.0 && l.etch_depth_um.is_none()));
+    }
+
     use super::*;
 
     #[test]

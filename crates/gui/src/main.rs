@@ -800,6 +800,25 @@ impl App {
                 if ui.small_button("All").clicked() {
                     d.s.scene.tech.layers.iter_mut().filter(|l| !l.kind.flat()).for_each(|l| l.visible = true);
                 }
+                ui.menu_button("Walls", |ui| {
+                    if ui
+                        .button("Typical angles")
+                        .on_hover_text("Metals 5°, poly 2°, MiM 3° narrower at the top; contacts and vias 3° wider at the top. Silicon stays vertical.")
+                        .clicked()
+                    {
+                        d.s.scene.tech.typical_sidewalls();
+                        d.s.scene.restack();
+                        ui.close();
+                    }
+                    if ui.button("All vertical").clicked() {
+                        d.s.scene.tech.vertical_sidewalls();
+                        d.s.scene.restack();
+                        ui.close();
+                    }
+                    ui.label(egui::RichText::new("Set single layers with the … button\nat the end of their row.").small().weak());
+                })
+                .response
+                .on_hover_text("Sidewall angles of all layers");
             });
         });
         ui.separator();
