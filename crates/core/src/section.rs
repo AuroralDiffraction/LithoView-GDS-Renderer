@@ -442,8 +442,8 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
             x2: x(b.t1_top),
             x3: x(b.t0_top),
             y1: y(b.z1),
-            fill: sc.tech.rgb(sc.solids[b.solid].layer),
-            alpha: l.opacity,
+            fill: sc.rgb3(sc.solids[b.solid].layer),
+            alpha: if sc.connector(sc.solids[b.solid].layer) { crate::scene::CONNECTOR_ALPHA } else { l.opacity },
             title: t,
         });
     }

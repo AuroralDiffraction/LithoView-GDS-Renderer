@@ -1177,7 +1177,7 @@ impl App {
         fill(0.0, s.length, lo, 0.0f64.min(hi), rgb(STI));
         fill(0.0, s.length, lo, (-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
         for b in &s.slabs {
-            trap(b, rgb(sc.tech.rgb(sc.solids[b.solid].layer)));
+            trap(b, rgb(sc.rgb3(sc.solids[b.solid].layer)));
         }
         // Height ticks
         let step = nice((hi - lo) / 5.0);

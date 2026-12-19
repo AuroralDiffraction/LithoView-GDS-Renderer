@@ -389,7 +389,7 @@ fn material(sc: &Scene, l: usize) -> ([f32; 3], f32, f32, f32) {
     }
     let t = &sc.tech.layers[l];
     let metal = matches!(t.kind, Kind::Metal | Kind::Via | Kind::Contact | Kind::Mim);
-    (lin(sc.tech.rgb(l)), t.opacity, if metal { 0.4 } else { 0.0 }, if metal { 0.45 } else { 0.8 })
+    (lin(sc.rgb3(l)), if sc.connector(l) { crate::scene::CONNECTOR_ALPHA } else { t.opacity }, if metal { 0.4 } else { 0.0 }, if metal { 0.45 } else { 0.8 })
 }
 
 /// Writes a model; the extension selects the format (`glb`, `obj` or `stl`).
