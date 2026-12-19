@@ -97,8 +97,9 @@ pub struct Scene {
     pub lib: Arc<Library>,
     pub tech: Tech,
     pub solids: Vec<Solid>,
-    /// Exploded view: spread of the layers above the silicon, as a share of the stack
-    /// height. 0 is the real stack. Takes effect on [`restack`](Scene::restack).
+    /// Exploded view: spread of the layers above the silicon as a share of the layout's
+    /// larger side; 1 spreads them over that height. 0 is the real stack. Takes effect on
+    /// [`restack`](Scene::restack).
     pub explode: f64,
     pub cells: Vec<SCell>,
     pub top: usize,
@@ -180,7 +181,9 @@ impl Scene {
 
     /// Applies new thicknesses. Geometry is stored without heights, so this is instant.
     pub fn restack(&mut self) {
-        self.solids = self.tech.explode(self.tech.solids(), self.explode);
+        let e = self.extent();
+        let spread = self.explode * e.w().max(e.h()) * self.dbu();
+        self.solids = self.tech.explode(self.tech.solids(), spread);
     }
 
     /// Bit mask of the solids whose layers are visible. `flat` includes 2D-only markers.
@@ -217,6 +220,30 @@ impl Scene {
             }
         }
         (lo - self.tech.substrate, hi)
+    }
+    /// Exploded view: one plane per lifted layer, at the bottom of its bodies, in um and
+    /// stack order, for layers whose solids are in `mask`. Empty when not exploded. Gate
+    /// oxide is left out: it is too thin to read as a layer of its own.
+    pub fn layer_planes(&self, mask: u64) -> Vec<(usize, f64)> {
+        use crate::tech::Kind;
+        if !self.explode.is_finite() || self.explode <= 0.0 {
+            return vec![];
+        }
+        // Only layers that the open cell uses.
+        let mask = mask & self.top_cell().mask;
+        let mut out: Vec<(usize, f64)> = vec![];
+        for (i, s) in self.solids.iter().enumerate() {
+            let k = self.tech.layers[s.layer].kind;
+            if mask >> i & 1 == 0 || s.z1 <= s.z0 || s.z1 <= 0.0 || !matches!(k, Kind::Poly | Kind::Contact | Kind::Metal | Kind::Via | Kind::Mim | Kind::Pad) {
+                continue;
+            }
+            match out.iter_mut().find(|p| p.0 == s.layer) {
+                Some(p) => p.1 = p.1.min(s.z0),
+                None => out.push((s.layer, s.z0)),
+            }
+        }
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
+        out
     }
     /// Height of the back of the die in view units. Silicon down to the bottom of
     /// `z_range` follows the vertical exaggeration; the bulk below it is drawn true to size,

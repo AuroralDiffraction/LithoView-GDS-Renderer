@@ -158,7 +158,7 @@ enum Cmd {
         zoom: f64,
         #[arg(short, long, default_value_t = 1.0)]
         z_scale: f64,
-        /// Pull the layers above the silicon apart; 1 adds as much space as the stack is tall
+        /// Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout
         #[arg(long, default_value_t = 0.0)]
         explode: f64,
         #[arg(long)]
@@ -182,7 +182,7 @@ enum Cmd {
         region: Option<String>,
         #[arg(short, long, default_value_t = 1.0)]
         z_scale: f64,
-        /// Pull the layers above the silicon apart; 1 adds as much space as the stack is tall.
+        /// Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout.
         /// In .html it is where the viewer's slider starts
         #[arg(long, default_value_t = 0.0)]
         explode: f64,

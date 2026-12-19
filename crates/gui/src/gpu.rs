@@ -182,6 +182,11 @@ pub struct Gpu {
     meshes: Vec<Option<ChunkMesh>>,
 }
 
+/// Exploded view: colour of the layer planes, and how far they reach past the layout as a
+/// share of its size.
+pub const PLANE: [u8; 3] = [205, 212, 224];
+pub const PLANE_MARGIN: f64 = 0.04;
+
 /// Cut faces and the wafer. The first `back` vertices are silicon and isolation on the cut,
 /// then up to `opaque` the section itself, then everything translucent.
 struct Plains {
@@ -641,6 +646,14 @@ impl Gpu {
         }
         for (z, col, alpha) in tops {
             quad([DVec3::new(a, c, z), DVec3::new(b, c, z), DVec3::new(b, d, z), DVec3::new(a, d, z)], col, alpha, alpha, DVec3::Z);
+        }
+        // Exploded view: a faint sheet under each layer, a little larger than the layout,
+        // and a hair below the layer so that the two do not flicker.
+        let m = PLANE_MARGIN * (b - a).max(d - c);
+        for (_, z) in sc.layer_planes(mask) {
+            let z = z * zs - f.camera.distance * 2e-4;
+            let at = |x, y| DVec3::new(x, y, z);
+            quad([at(a - m, c - m), at(b + m, c - m), at(b + m, d + m), at(a - m, d + m)], PLANE, 16, 16, DVec3::Z);
         }
         Plains { v, back, opaque }
     }

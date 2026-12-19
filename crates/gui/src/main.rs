@@ -6,6 +6,7 @@ mod gpu;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
+use glam::DVec3;
 use gpu::{Frame3, Gpu, Pane};
 use litho_core::cpu2d::{self, Opts2d};
 use litho_core::cpu3d::{self, Opts3d};
@@ -1335,6 +1336,7 @@ impl App {
         let paint = ui.painter_at(rect);
         paint.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "3D");
+        layer_planes(d, &paint, rect, mask);
         // The orbit centre is always the surface in the middle of the view.
         if resp.dragged() {
             let c = rect.center();
@@ -1354,8 +1356,8 @@ impl App {
         let r = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(200.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             ui.spacing_mut().slider_width = 90.0;
-            let explode = egui::Slider::new(&mut d.s.scene.explode, 0.0..=3.0).text("Explode").custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v:.2}") });
-            if ui.add(explode).on_hover_text("Pull the layers above the silicon apart. 1 adds as much space as the stack is tall.").changed() {
+            let explode = egui::Slider::new(&mut d.s.scene.explode, 0.0..=1.5).text("Explode").custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v:.2}") });
+            if ui.add(explode).on_hover_text("Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.").changed() {
                 d.s.scene.restack();
             }
         });
@@ -1659,5 +1661,60 @@ fn count(n: f64) -> String {
         n if n >= 1e6 => format!("{:.1} M", n / 1e6),
         n if n >= 1e4 => format!("{:.0} k", n / 1e3),
         _ => format!("{n}"),
+    }
+}
+
+/// Exploded view: outlines of the layer planes and their names, on top of the 3D image.
+fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
+    {
+        let planes = d.s.scene.layer_planes(mask);
+        if planes.is_empty() {
+            return;
+        }
+        let cam = d.cam;
+        let (r, u, f) = cam.basis();
+        let eye = cam.eye();
+        let focal = rect.height() as f64 * 0.5 / (cam.fov_y.to_radians() * 0.5).tan();
+        let near = cam.distance * 1e-3;
+        let to_screen = |p: DVec3| {
+            let v = p - eye;
+            let z = v.dot(f);
+            (z > near).then(|| rect.center() + Vec2::new((v.dot(r) / z * focal) as f32, (-v.dot(u) / z * focal) as f32))
+        };
+        let e = d.s.scene.extent().scale(d.s.scene.dbu());
+        let m = gpu::PLANE_MARGIN * e.w().max(e.h());
+        let [pr, pg, pb] = gpu::PLANE;
+        let line = Stroke::new(1.0, Color32::from_rgba_unmultiplied(pr, pg, pb, 70));
+        let text = Color32::from_rgba_unmultiplied(220, 225, 235, 200);
+        let font = egui::FontId::proportional(12.0);
+        // Top layer first, so that where names would collide the upper one wins.
+        let mut taken: Vec<f32> = vec![];
+        for &(layer, z) in planes.iter().rev() {
+            let z = z * cam.z_scale;
+            let pts: Vec<Pos2> = [(e.x0 - m, e.y0 - m), (e.x1 + m, e.y0 - m), (e.x1 + m, e.y1 + m), (e.x0 - m, e.y1 + m)]
+                .iter()
+                .filter_map(|&(x, y)| to_screen(DVec3::new(x, y, z)))
+                .collect();
+            if pts.len() < 4 {
+                continue;
+            }
+            let mut ring = pts.clone();
+            ring.push(pts[0]);
+            paint.add(egui::Shape::line(ring, line));
+            // The name sits at the corner furthest to the right, like a callout.
+            let c = pts.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+            if !rect.contains(c) || taken.iter().any(|y| (y - c.y).abs() < 14.0) {
+                continue;
+            }
+            taken.push(c.y);
+            let name = d.s.scene.tech.layers[layer].name.clone();
+            let g = paint.layout_no_wrap(name, font.clone(), text);
+            // Right of the corner when there is room, otherwise inside the pane.
+            let x = (c.x + 13.0).min(rect.right() - g.size().x - 6.0);
+            if x > c.x {
+                paint.line_segment([c, Pos2::new(x - 3.0, c.y)], line);
+            }
+            paint.galley(Pos2::new(x, c.y - g.size().y / 2.0), g, text);
+        }
     }
 }

@@ -520,7 +520,8 @@ mod tests {
         let mut s = demo(4, 4);
         let flat = s.scene.solids.clone();
         let tech = s.scene.tech.clone();
-        let top = flat.iter().filter(|b| b.z1 > 0.0 && b.z0 >= 0.0).map(|b| b.z1).fold(0.0, f64::max);
+        let e = s.scene.extent();
+        let top = e.w().max(e.h()) * s.scene.dbu();
         s.scene.explode = 1.0;
         s.scene.restack();
         let mut lifts = vec![];
@@ -534,7 +535,7 @@ mod tests {
                 lifts.push((a.layer, lift));
             }
         }
-        // One step per layer, in stack order, up to the stack height for explode = 1.
+        // One step per layer, in stack order, up to the layout size for explode = 1.
         lifts.sort_by(|x, y| x.0.cmp(&y.0));
         assert!(lifts.windows(2).all(|w| if w[0].0 == w[1].0 { (w[0].1 - w[1].1).abs() < 1e-9 } else { w[1].1 > w[0].1 }));
         assert!((lifts.last().unwrap().1 - top).abs() < 1e-9);
