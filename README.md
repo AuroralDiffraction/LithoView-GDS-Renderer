@@ -125,6 +125,10 @@ For other processes, use one of these:
 
 Layers without a place in the stack are drawn in the top view only.
 
+### Die thickness
+
+The silicon ends at the back of the die, 300 µm below the surface by default, a typical die after back grinding (whole wafers are 725 to 775 µm). Change it with `--thickness die=100` (also `wafer=`), `"die_thickness"` in a stack file, *3D options > Die thickness* in the viewer, or the field under *Silicon substrate* in exported HTML. Down to just below the wells the silicon follows the Z exaggeration; the bulk underneath is drawn true to size, so a thick die does not dwarf an exaggerated stack. Mesh exports include the die with `--substrate`.
+
 ### Colours
 
 The built-in colours are Cadence's stock display colours, with the assignments of the NCSU-style `display.drf` that [OpenRAM](https://raw.githubusercontent.com/VLSIDA/OpenRAM/stable/technology/scn4m_subm/tf/display.drf) ships: red poly, yellow contacts, light blue metal 1, magenta metal 2, navy metal 3, tan metal 4, and vias in the colour of the metal above.

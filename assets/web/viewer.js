@@ -220,7 +220,9 @@ scene.add(sun);
 const world = new THREE.Group(); // scaled in z for exaggeration
 scene.add(world);
 
-const deep = () => Math.max(size * 0.25, 4) * state.z;
+// Back side of the die. Silicon down to the bottom of zRange follows the Z exaggeration;
+// the bulk below it is drawn true to size, so a thick die does not dwarf the stack.
+const dieBottom = () => { const lo = zRange()[0]; return lo * state.z - Math.max(0, (tech.die_thickness ?? 300) + lo); };
 const state = { z: meta.zScale, substrate: true, trench: true, trenchGlass: 0.35, fade: true, panel: true,
   // Section line in dbu. Its middle starts in the middle of the layout.
   cut: { on: false, a: [B[0], (B[1] + B[3]) / 2 + 0.5], b: [B[2], (B[1] + B[3]) / 2 + 0.5] } };
@@ -279,7 +281,6 @@ function seeThrough() {
   });
 }
 const cube = new THREE.BoxGeometry(1, 1, 1).translate(0.5, 0.5, 0.5);
-// The wafer fades out downwards, so there is no underside to look at.
 const plainMat = o => new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, forceSinglePass: true, ...o });
 const subMat = plainMat({ transparent: true, depthWrite: false }), stiMat = new THREE.MeshBasicMaterial({ color: STI, transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
 const substrate = new THREE.Mesh(new THREE.BufferGeometry(), subMat), trench = new THREE.Mesh(new THREE.BufferGeometry(), stiMat), trenchTop = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), stiMat);
@@ -673,11 +674,8 @@ function section() {
     for (const k of [0, 1]) if (Math.abs(d[k]) > 1e-12) { const u = (B[k] - o[k]) / d[k], v = (B[k + 2] - o[k]) / d[k]; ta = Math.max(ta, Math.min(u, v)); tb = Math.min(tb, Math.max(u, v)); }
     const P = [], C = [], BP = [], BC = [], FP = [], FC = [];
     if (state.substrate && tb > ta) {
-      const [z0] = zRange();
       col.set('#4a4f59');
-      quad(BP, BC, ta, tb, z0, -sti());
-      quad(FP, [], ta, tb, z0 * state.z - deep(), z0 * state.z);
-      for (let i = 0; i < 6; i++) FC.push(col.r, col.g, col.b, i === 2 || i > 3 ? 1 : 0);
+      quad(BP, BC, ta, tb, dieBottom() / state.z, -sti());
     }
     if (state.trench && tb > ta) { col.set(STI); quad(BP, BC, ta, tb, -sti(), 0); }
     hits.forEach((h, s) => {
@@ -821,7 +819,8 @@ function pan(held, dx, dy) {
   limit();
 }
 function zoom(x, y, k) {
-  const p = anchor(x, y), eye = eyeOf(), [z0, z1] = zRange(), most = Math.max(size, (z1 - z0) * state.z) * 4 + 5;
+  // Far enough to see the whole die, back side included.
+  const p = anchor(x, y), eye = eyeOf(), z1 = zRange()[1], most = Math.max(size, z1 * state.z - dieBottom()) * 4 + 5;
   const d = Math.max(Math.hypot(...add(p, eye, -1)), 1e-9);
   k = clamp(k * d, Math.min(0.3, d), Math.max(most, d * 0.9)) / d;
   cam.d = Math.max(cam.d * k, 1e-3);
@@ -1042,7 +1041,7 @@ function restyle() {
   stack();
   heights();
   world.scale.z = state.z;
-  const x0 = (B[0] - cx) * dbu, y0 = (B[1] - cy) * dbu, x1 = -x0, y1 = -y0, S = -sti() * state.z, mid = zRange()[0] * state.z, lo = mid - deep();
+  const x0 = (B[0] - cx) * dbu, y0 = (B[1] - cy) * dbu, x1 = -x0, y1 = -y0, S = -sti() * state.z, lo = dieBottom();
   // The p-well covers the silicon and has the same sides, so leave those out:
   // coinciding surfaces flicker.
   const well = solids.findIndex((q, s) => !q.part && shown(s) && usedSolids.includes(s) && tech.layers[q.layer].id === 'pwell'), hi = well < 0 ? S : solids[well].z0 * state.z;
@@ -1052,7 +1051,8 @@ function restyle() {
     for (const j of [0, 1, 2, 0, 2, 3]) { P.push(v[j][0], v[j][1], v[j][2]); C.push(0.2 * k, 0.22 * k, 0.26 * k, v[j][3]); }
   });
   const P = [], C = [], T = [];
-  wall(P, C, mid, hi, 0.4, 0.4); wall(P, C, lo, mid, 0, 0.4);
+  wall(P, C, lo, hi, 0.4, 0.4);
+  for (const j of [0, 1, 2, 0, 2, 3]) { P.push(...corners[j], lo); C.push(0.2, 0.22, 0.26, 0.4); } // back of the die
   if (well < 0) for (const j of [0, 1, 2, 0, 2, 3]) { P.push(...corners[j], hi - 0.01 - size * 1e-4); C.push(0.25, 0.27, 0.32, 0.4); }
   wall(T, [], S, 0, 1, 1);
   setGeometry(substrate, P, C, 4); setGeometry(trench, T);
@@ -1133,10 +1133,13 @@ function slider(label, min, max, step, get, set, fmt) {
   p.append(el('div', { className: 'row' }, ...[['Iso', 30, 35], ['Top', 0, 89.9], ['Front', 0, 10], ['Side', 90, 10]].map(([t, a, e]) => el('button', { textContent: t, onclick: () => { settle(); cam.az = a; cam.el = e; limit(); } })),
     el('button', { textContent: 'Fit', onclick: () => view(30, 35) })));
   const check = (text, on, set) => { const c = el('input', { type: 'checkbox', checked: on }); c.onchange = () => set(c.checked); return [el('label', { className: 'check' }, c, text), c]; };
+  const die = el('input', { type: 'number', min: 0.1, max: 2000, step: 10, value: tech.die_thickness ?? 300, ariaLabel: 'Die thickness in µm', className: 'die' });
+  die.onchange = () => { const v = +die.value; if (v > 0 && v <= 2000) { tech.die_thickness = v; restyle(); section(); place(); } else die.value = tech.die_thickness ?? 300; };
   const [glassRow, glassBox] = check('Translucent layers (T)', tech.translucent, v => { tech.translucent = v; mode(); restyle(); });
   p.append(el('fieldset', {}, el('legend', { textContent: 'View' }), glassRow,
     check('Fade layers near the camera', state.fade, v => { state.fade = v; draw = true; })[0],
-    check('Silicon substrate', state.substrate, v => { state.substrate = v; restyle(); section(); })[0]));
+    check('Silicon substrate', state.substrate, v => { state.substrate = v; die.disabled = !v; restyle(); section(); })[0],
+    el('label', { className: 'check', title: 'Silicon from the surface to the back of the die. Below the wells it is drawn true to size, whatever the Z scale.' }, die, ' Die thickness µm')));
   const used = new Set(topCell.cov.map(c => solids[c.s].layer));
   const tb = el('tbody'), depth = [], boxes = [], head = el('th');
   const opacity = (name, get, set) => { const r = el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: get(), ariaLabel: `${name} opacity`, className: 'glass' }); r.oninput = () => { r.title = Math.round(r.value * 100) + ' %'; set(+r.value); restyle(); }; return r; };
@@ -1182,7 +1185,7 @@ function place() {
   // Clip planes hug the content so depth precision holds at every zoom level.
   const [z0, z1] = zRange().map(z => z * state.z);
   camera.near = Math.max(cam.d * 0.02, 1e-3);
-  camera.far = cam.d * 2 + Math.hypot(size * 1.5, z1 - z0) * 1.5 + camera.position.length() + deep();
+  camera.far = cam.d * 2 + Math.hypot(size * 1.5, z1 - z0) * 1.5 + camera.position.length() - dieBottom();
   camera.updateProjectionMatrix();
   trenchTop.position.z = -0.004 - cam.d * 2e-4; // just below the surface, or it would cover source and drain
   if (bodyClip.length) bodyPlane.constant = plane.constant - cam.d * tanHalf * 2 / innerHeight;

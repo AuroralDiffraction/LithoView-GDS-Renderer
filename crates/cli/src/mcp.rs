@@ -38,7 +38,7 @@ fn tools() -> Value {
         tool("list_cells", "Cells with size and polygon counts, largest first.",
             json!({"filter": string("Case-insensitive substring"), "limit": int("Default 50")}), json!([]), true),
         tool("select_cell", "Make another cell the top of all views.", json!({"cell": string("Cell name")}), json!(["cell"]), false),
-        tool("set_layers", "Change layer thickness (um), visibility, colour, opacity or GDS assignment. Heights are recomputed from the process order, so layers can never be stacked wrongly. Returns the stack.",
+        tool("set_layers", "Change layer thickness (um; \"die\" sets the die thickness), visibility, colour, opacity or GDS assignment. Heights are recomputed from the process order, so layers can never be stacked wrongly. Returns the stack.",
             json!({"thickness": {"type": "object", "description": "{\"met1\": 0.5}"}, "visible": {"type": "object", "description": "{\"poly\": false}"},
                 "color": {"type": "object", "description": "{\"met1\": \"#3366ff\"}"}, "opacity": {"type": "object", "description": "0 to 1, used by translucent views: {\"met1\": 0.2}"}, "map": {"type": "object", "description": "{\"68/20\": \"met1\"}"}}), json!([]), false),
         tool("view_top", "Top view (2D) as an image. Returns the exact window so pixels can be converted to um.",
