@@ -261,7 +261,10 @@ async function start() {
     vel = 0; spinning(false);
   };
 
-  let spin = false, vel = 0; // turning speed, degrees per second
+  // Opening spin: start a little way back, turning, and glide to a stop at the view.
+  const S = meta.spinning;
+  let spin = false, vel = S.opening; // turning speed, degrees per second
+  pTurn -= (S.opening - S.stop) / S.damping;
   const spinning = on => { spin = on; $('spin').setAttribute('aria-pressed', on); };
   $('hero').onclick = () => go('hero');
   $('front').onclick = () => go('front');
@@ -328,9 +331,9 @@ async function start() {
       const k = 1 - Math.exp(-dt * 8);
       pSpin += (target[0] - pSpin) * k; pTilt += (target[1] - pTilt) * k; pTurn += (target[2] - pTurn) * k;
       if (Math.abs(target[0] - pSpin) + Math.abs(target[1] - pTilt) + Math.abs(target[2] - pTurn) < 0.01) { [pSpin, pTilt, pTurn] = target; target = null; }
-    } else if (!last && Math.abs(vel) > 2) {
+    } else if (!last && Math.abs(vel) > S.stop) {
       pTurn += vel * dt;
-      vel *= Math.exp(-dt * 0.55); // light damping: a flick spins a few turns
+      vel *= Math.exp(-dt * S.damping); // light damping: a flick spins a few turns
     }
     die.quaternion.copy(pose(pSpin, pTilt, pTurn));
     camera.position.set(0, 0, radius / Math.sin(14 * Math.PI / 180) * 1.02 / zoom);

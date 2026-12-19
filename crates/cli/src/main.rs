@@ -414,8 +414,8 @@ fn run(cli: Cli) -> Result<()> {
             let o = ShotOpts {
                 width: width.unwrap_or(if gif { 560 } else { d.width }).clamp(16, 8192),
                 height: height.unwrap_or(if gif { 560 } else { d.height }).clamp(16, 8192),
-                spin: spin.unwrap_or(if gif { 0.0 } else { d.spin }),
-                tilt: tilt.unwrap_or(if gif { -12.0 } else { d.tilt }),
+                spin: spin.unwrap_or(d.spin),
+                tilt: tilt.unwrap_or(d.tilt),
                 turn: turn.unwrap_or(d.turn),
                 background: match background.as_str() {
                     "dark" => d.background,

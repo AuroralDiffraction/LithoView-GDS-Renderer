@@ -158,8 +158,9 @@ impl Real {
             lut: lut.into(),
             spin: o.spin,
             tilt: o.tilt,
-            turn: o.turn,
-            vel: 0.0,
+            // Opening spin, gliding to a stop at the default view.
+            turn: o.turn - litho_core::shot::opening_travel(),
+            vel: litho_core::shot::OPENING_SPIN,
             zoom: 1.0,
             vivid: o.vivid,
             turning: false,
@@ -1563,9 +1564,9 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
         }
         r.vel = r.vel * 0.6 + v.x as f64 * 0.45 / dt * 0.4;
         moving = true;
-    } else if r.vel.abs() > 2.0 {
+    } else if r.vel.abs() > litho_core::shot::SPIN_STOP {
         r.turn += r.vel * dt;
-        r.vel *= (-dt * 0.55).exp();
+        r.vel *= (-dt * litho_core::shot::SPIN_DAMPING).exp();
         moving = true;
         ui.ctx().request_repaint();
     }
@@ -1629,7 +1630,7 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
             return;
         }
         let r = d.real.as_mut().unwrap();
-        for (t, spin, tilt, turn) in [("Angled", 0.0, -58.0, 0.0), ("Front", 0.0, 0.0, 0.0), ("Back", 0.0, 0.0, 180.0)] {
+        for (t, spin, tilt, turn) in [("Angled", 0.0, -13.0, -17.0), ("Front", 0.0, 0.0, 0.0), ("Back", 0.0, 0.0, 180.0)] {
             if ui.small_button(t).clicked() {
                 r.pose(spin, tilt, turn);
                 r.turning = false;

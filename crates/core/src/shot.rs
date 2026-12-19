@@ -507,6 +507,16 @@ pub const SHEEN: f64 = 0.7;
 /// Sharp and broad (matte) reflections of the glossy non-metal surface.
 pub const GLOSS: f64 = 0.6;
 pub const MATTE: f64 = 0.015;
+/// Opening spin of the interactive viewers: the die starts turning at this speed
+/// (degrees per second) and glides to a stop at the default pose.
+pub const OPENING_SPIN: f64 = 40.0;
+/// Damping of a spinning die, per second, and the speed at which it stops.
+pub const SPIN_DAMPING: f64 = 0.55;
+pub const SPIN_STOP: f64 = 2.0;
+/// How far the opening spin travels, degrees.
+pub fn opening_travel() -> f64 {
+    (OPENING_SPIN - SPIN_STOP) / SPIN_DAMPING
+}
 /// Share of the rainbow colour in metal reflections.
 pub const IRIDESCENCE: f64 = 0.45;
 /// Size of the lights in sharp reflections, relative to their size elsewhere.
@@ -567,15 +577,15 @@ fn lights() -> [Light; 5] {
     // Tall, narrow strip softboxes, as in product photography: they show as vertical bars
     // in the reflections.
     [
-        // Main softbox above and behind, where a straight die at the default tilt mirrors
-        // it: reflections are strongest with the die straight and fade as it turns. It is
-        // wide enough to light the whole die and long enough for the tilt range.
-        Light { dir: DVec3::new(0.0, 0.9, -0.44).normalize(), radius: 0.24, length: 0.5, color: [0.4, 0.4, 0.42] },
+        // Main softbox above the camera, where a straight die at the default tilt (-13
+        // degrees) mirrors it: reflections are strongest with the die straight and fade as
+        // it turns. It is wide enough to light the whole die.
+        Light { dir: DVec3::new(0.0, 0.44, 0.9).normalize(), radius: 0.24, length: 0.5, color: [0.34, 0.34, 0.36] },
         // Weak strips left and right, so a turned die still catches some light.
         Light { dir: DVec3::new(-0.6, 0.45, 0.66).normalize(), radius: 0.07, length: 0.5, color: [0.32, 0.3, 0.28] },
         Light { dir: DVec3::new(0.62, 0.4, 0.68).normalize(), radius: 0.06, length: 0.5, color: [0.24, 0.27, 0.32] },
         // Coaxial strip, as under a microscope: what makes a face-on die colourful.
-        Light { dir: DVec3::new(0.0, 0.0, 1.0), radius: 0.16, length: 0.5, color: [0.5, 0.5, 0.5] },
+        Light { dir: DVec3::new(0.0, 0.0, 1.0), radius: 0.12, length: 0.08, color: [0.3, 0.3, 0.3] },
         // Low rim strip from behind.
         Light { dir: DVec3::new(0.15, -0.55, -0.8).normalize(), radius: 0.12, length: 0.5, color: [0.7, 0.75, 0.9] },
     ]
@@ -624,7 +634,7 @@ pub struct ShotOpts {
 
 impl Default for ShotOpts {
     fn default() -> Self {
-        ShotOpts { width: 1200, height: 900, spin: 0.0, tilt: -58.0, turn: 0.0, background: [12, 13, 18], aa: 2, zoom: 1.0, vivid: 1.8 }
+        ShotOpts { width: 1200, height: 900, spin: 0.0, tilt: -13.0, turn: -17.0, background: [12, 13, 18], aa: 2, zoom: 1.0, vivid: 1.8 }
     }
 }
 
@@ -1104,6 +1114,7 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2], l.length]).collect::<Vec<_>>(),
         "iridescence": IRIDESCENCE,
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
+        "spinning": {"opening": OPENING_SPIN, "damping": SPIN_DAMPING, "stop": SPIN_STOP},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),
         "textures": {
             "vis": vis,
