@@ -325,30 +325,54 @@ function layerPlanes() {
     const label = document.createElement('span');
     label.textContent = tech.layers[layer].name;
     planeLabels.append(label);
-    planeList.push({ corners, label });
+    planeList.push({ corners, label, full: tech.layers[layer].name, short: tech.layers[layer].id });
   }
 }
-// Names at the corner furthest right; where two would collide the upper layer wins.
+// Names in one column right of the planes, each joined to its plane's right corner by a
+// leader line, so that they never sit on the layout. Short names when the full ones do not
+// fit; where two would collide the upper layer wins.
+const leaders = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+leaders.id = 'leaders'; document.body.append(leaders);
 function placeLabels() {
-  const taken = [], v = new THREE.Vector3(), h = innerHeight, panel = $('panel');
+  leaders.replaceChildren();
+  if (!planeList.length) return;
+  const v = new THREE.Vector3(), h = innerHeight, panel = $('panel');
   // Stay clear of the side panel when it is open.
   const box = panel && !panel.hidden && panel.offsetWidth ? panel.getBoundingClientRect() : null;
-  const w = box && box.left > innerWidth / 2 ? box.left : innerWidth, bottom = box && box.left <= innerWidth / 2 ? box.top : innerHeight;
-  for (const { corners, label } of planeList) {
+  const w = box && box.left > innerWidth / 2 ? box.left : innerWidth, bottom = box && box.left <= innerWidth / 2 ? box.top : h;
+  const at = planeList.map(({ corners }) => {
     let best = null;
     for (const c of corners) {
       v.copy(c); world.localToWorld(v); v.project(camera);
-      if (v.z > 1) { best = null; break; }
-      const p = [(v.x + 1) / 2 * w, (1 - v.y) / 2 * h];
+      if (v.z > 1) return null;
+      const p = [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * h];
       if (!best || p[0] > best[0]) best = p;
     }
-    const ok = best && best[0] > 0 && best[0] < w && best[1] > 0 && best[1] < Math.min(h, bottom) && !taken.some(y => Math.abs(y - best[1]) < 14);
-    label.hidden = !ok;
-    if (!ok) continue;
-    taken.push(best[1]);
-    const x = Math.min(best[0] + 8, w - label.offsetWidth - 8);
-    label.style.transform = `translate(${x}px, ${best[1] - 8}px)`;
+    return best;
+  });
+  const seen = at.filter(Boolean);
+  if (!seen.length) { planeList.forEach(q => { q.label.hidden = true; }); return; }
+  let col = Math.max(...seen.map(p => p[0])) + 16;
+  const widest = () => Math.max(...planeList.map(q => q.label.offsetWidth));
+  planeList.forEach(q => { q.label.hidden = false; q.label.textContent = q.full; });
+  if (col + widest() > w - 8) {
+    planeList.forEach(q => { q.label.textContent = q.short; });
+    col = Math.min(col, w - 8 - widest());
   }
+  const taken = [];
+  planeList.forEach(({ label }, i) => {
+    const p = at[i];
+    const ok = p && p[1] > 0 && p[1] < Math.min(h, bottom) && !taken.some(y => Math.abs(y - p[1]) < 15);
+    label.hidden = !ok;
+    if (!ok) return;
+    taken.push(p[1]);
+    label.style.transform = `translate(${col}px, ${p[1] - 8}px)`;
+    if (col - 4 > p[0] + 2) {
+      const l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      Object.entries({ x1: p[0] + 2, y1: p[1], x2: col - 4, y2: p[1] }).forEach(([k, x]) => l.setAttribute(k, x));
+      leaders.append(l);
+    }
+  });
 }
 // Silicon and section share one plane. Painting them in order without comparing their
 // depths is what keeps them from flickering: backdrop, section, then the backdrop's depth.
