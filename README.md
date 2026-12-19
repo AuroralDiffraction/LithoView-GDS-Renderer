@@ -137,6 +137,17 @@ The built-in colours are Cadence's stock display colours, with the assignments o
 
 That file describes a four-metal process and gives both wells the same colour. The colours of the p-well, deep n-well, local interconnect, metal 5 and up, channels, taps, gate oxide and MiM plates are our choices from the same palette. Trench isolation is dark gray. If your PDK differs, change them in the layer panel or in a stack file.
 
+*Colours* in the viewer (a menu in the desktop app, a list in exported HTML, where the first entry is the colours the file was written with) or `--palette` on the command line switches all main layers at once. Each palette assigns colours by role (wells, n and p diffusion, poly, each metal level, vias), so it works for every process. Vias take the colour of the metal above unless the palette says otherwise:
+
+| Palette | `--palette` | Notes |
+|---|---|---|
+| PDK default | `pdk` | The stack's own colours |
+| KLayout | `klayout` | From `sky130A.lyp` in the SkyWater open PDK |
+| Okabe-Ito | `okabe-ito` | Colour-blind safe ([Okabe & Ito, Color Universal Design](https://jfly.uni-koeln.de/color/)) |
+| Tol muted | `tol-muted` | Colour-blind safe ([Paul Tol, Colour Schemes](https://sronpersonalpages.nl/~pault/)) |
+| Tol vibrant | `tol-vibrant` | High contrast |
+| Metals by height | `viridis` | Metals from violet to yellow bottom to top; useful in exploded views |
+
 ## How it stays fast
 
 - **Nothing is flattened.** Each cell is stored and meshed once and drawn with instancing. Arrays stay arrays.

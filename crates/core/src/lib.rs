@@ -15,6 +15,7 @@ pub mod geom;
 pub mod html;
 pub mod image;
 pub mod mesh;
+pub mod palette;
 pub mod pick;
 pub mod region;
 pub mod scene;
