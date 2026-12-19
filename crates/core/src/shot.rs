@@ -58,12 +58,14 @@ pub struct Reflector {
 }
 
 /// Hues of an enhanced die shot: the top metal pale gold, lower metals blue, teal, magenta
-/// and olive, then copper; poly red-brown; silicon dark green.
+/// and olive, then copper; poly copper; silicon dark green.
 pub const METAL_TINTS: [[f64; 3]; 6] = [[1.0, 0.86, 0.6], [0.5, 0.58, 0.95], [0.42, 0.8, 0.72], [0.88, 0.56, 0.82], [0.8, 0.74, 0.42], [0.72, 0.52, 0.42]];
-pub const POLY_TINT: [f64; 3] = [0.78, 0.4, 0.34];
+pub const POLY_TINT: [f64; 3] = [1.0, 0.5, 0.24];
 pub const SILICON_TINT: [f64; 3] = [0.025, 0.055, 0.048];
 /// How much of a layer's colour is its die-shot hue rather than its film colour.
 pub const TINT: f64 = 0.6;
+/// The same for poly, which keeps most of its copper hue.
+pub const POLY_SHARE: f64 = 0.9;
 
 /// Material maps of a die seen from above. Rows run from the top (north) edge.
 pub struct Shot {
@@ -841,10 +843,10 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
     //   dimly, a sharp mirror of the lights, a faint broad matte sheen, and a slight rainbow
     //   from the films that changes with the angle.
     // The dark colour follows the film colour face on, so thickness clouds still show.
-    let shade = |f: [f64; 3], tint: [f64; 3]| {
+    let shade = |f: [f64; 3], tint: [f64; 3], share: f64| {
         let f = saturate(f, vivid);
         let l = 0.2126 * f[0] + 0.7152 * f[1] + 0.0722 * f[2];
-        [0, 1, 2].map(|k| f[k] * (1.0 - TINT) + tint[k] * (0.2 + 1.3 * l) * TINT)
+        [0, 1, 2].map(|k| f[k] * (1.0 - share) + tint[k] * (0.2 + 1.3 * l) * share)
     };
     let mut dark = [0.0; 3];
     let mut metal_rgb = [0.0; 3];
@@ -861,7 +863,8 @@ fn top(shot: &Shot, lut: &Lut, ls: &[Light], inv: &DMat3, p: DVec3, nc: DVec3, v
                     metal_rgb[k] += vis[c] * (0.45 + 0.5 * t[k]) * (0.85 + 0.15 * f[k] / l);
                 }
             } else {
-                let f0 = shade(lut.get(c, 1.0, off), t);
+                // Poly keeps most of its copper hue.
+                let f0 = shade(lut.get(c, 1.0, off), t, POLY_SHARE);
                 for k in 0..3 {
                     dark[k] += vis[c] * f0[k];
                 }
@@ -1064,7 +1067,7 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "tints": shot.layers.iter().map(|l| l.tint).collect::<Vec<_>>(),
         "metal": shot.layers.iter().map(|l| l.metal).collect::<Vec<_>>(),
         "siliconTint": SILICON_TINT,
-        "look": {"base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT, "gloss": GLOSS, "matte": MATTE, "highlight": HIGHLIGHT, "satin": SATIN},
+        "look": {"polyShare": POLY_SHARE, "base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT, "gloss": GLOSS, "matte": MATTE, "highlight": HIGHLIGHT, "satin": SATIN},
         "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2]]).collect::<Vec<_>>(),
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),

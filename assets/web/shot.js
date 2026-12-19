@@ -48,7 +48,7 @@ uniform vec2 uSize; uniform float uThick; uniform mat3 uInv;
 uniform vec3 uLDir[5]; uniform float uLRad[5]; uniform vec3 uLCol[5];
 uniform vec3 uTint[12]; uniform float uMetal[12]; uniform vec3 uSiTint; uniform vec4 uLook; // base, sheen, rainbow, tint
 uniform vec3 uGloss; // gloss, matte, highlight size
-uniform float uSatin;
+uniform float uSatin; uniform float uPolyShare;
 varying vec3 vObj; varying vec3 vWorld; varying vec3 vNW; varying vec3 vNO;
 
 float sm(float a, float b, float x) { float t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
@@ -100,10 +100,10 @@ vec3 spectral(float nm) {
   return max(rgb, 0.0) * 0.55;
 }
 vec3 saturate3(vec3 c) { float l = dot(c, vec3(0.2126, 0.7152, 0.0722)); return max(l + (c - l) * uVivid, 0.0); }
-vec3 shade(vec3 f, vec3 tint) {
+vec3 shade(vec3 f, vec3 tint, float share) {
   f = saturate3(f);
   float l = dot(f, vec3(0.2126, 0.7152, 0.0722));
-  return f * (1.0 - uLook.w) + tint * (0.2 + 1.3 * l) * uLook.w;
+  return f * (1.0 - share) + tint * (0.2 + 1.3 * l) * share;
 }
 float pitchUm(float code) { code = floor(code * 255.0 + 0.5); return code < 0.5 ? 0.0 : 0.2 * pow(250.0, (code - 1.0) / 254.0); }
 float diffuseOf(vec3 n) {
@@ -131,7 +131,7 @@ vec3 top(vec3 N, vec3 V, vec3 R, float cosv) {
         float lm = max(dot(fm, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
         metalRgb += s * (0.45 + 0.5 * uTint[i]) * (0.85 + 0.15 * fm / lm);
         metal += s;
-      } else dark += s * shade(lut(i, 1.0, off), uTint[i]);
+      } else dark += s * shade(lut(i, 1.0, off), uTint[i], uPolyShare);
       used += s;
     }
   }
@@ -223,6 +223,7 @@ async function start() {
       uLook: { value: new THREE.Vector4(meta.look.base, meta.look.sheen, meta.look.rainbow, meta.look.tint) },
       uGloss: { value: new THREE.Vector3(meta.look.gloss, meta.look.matte, meta.look.highlight) },
       uSatin: { value: meta.look.satin },
+      uPolyShare: { value: meta.look.polyShare },
     },
   });
   const geo = new THREE.BoxGeometry(W, H, T);
