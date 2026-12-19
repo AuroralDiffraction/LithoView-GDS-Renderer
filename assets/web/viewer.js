@@ -26,8 +26,13 @@ function liftOf(i) {
   const k = tech.layers[i].kind;
   if (k === 'well' || k === 'deep_well') return 'wells';
   if (k === 'diffusion' || k === 'channel' || k === 'gate_oxide' || k === 'poly') return 'devices';
-  return ['contact', 'metal', 'via', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
+  return ['metal', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
 }
+// Exploded, contacts and vias are faint grey connectors between the layers they join.
+const isConnector = i => ['contact', 'via'].includes(tech.layers[i].kind);
+const connects = s => explode > 0 && isConnector(solids[s].layer);
+const CONNECTOR = '#9aa3ad', CONNECTOR_ALPHA = 0.35;
+const colorOf = s => connects(s) ? CONNECTOR : tech.layers[solids[s].layer].color;
 function lifts(list) {
   const has = g => list.some(q => q.z1 > q.z0 && liftOf(q.layer) === g);
   return [...['wells', 'devices'].filter(has), ...tech.layers.map((_, i) => 'layer' + i).filter(has)];
@@ -76,7 +81,20 @@ function stack() {
   const spread = explode * layoutSize;
   if (spread > 0) {
     const order = lifts(out), gap = spread / Math.max(order.length, 1);
-    for (const q of out) { const r = order.indexOf(liftOf(q.layer)); if (r >= 0) { const d = gap * (r + 1); q.z0 += d; q.z1 += d; q.slopeFrom += d; } }
+    const rise = q => { const r = order.indexOf(liftOf(q.layer)); return r >= 0 ? gap * (r + 1) : 0; };
+    // What a connector joins follows from heights alone, as in Tech::explode.
+    const ends = out.filter(q => q.z1 > q.z0 && !isConnector(q.layer)).map(q => [q.z0, q.z1, rise(q)]);
+    for (const q of out) {
+      if (isConnector(q.layer)) {
+        let below = null, above = null;
+        for (const e of ends) {
+          if (e[1] <= q.z0 + 1e-6 && (!below || e[1] > below[1])) below = e;
+          if (e[0] >= q.z1 - 1e-6 && (!above || e[0] < above[0])) above = e;
+        }
+        const b = below ? below[2] : 0, a = above ? above[2] : b;
+        q.z0 += b; q.z1 += a; q.slopeFrom = q.z0;
+      } else { const d = rise(q); q.z0 += d; q.z1 += d; q.slopeFrom += d; }
+    }
   }
   solids = out;
 }
@@ -295,7 +313,9 @@ function heights() {
 function seeThrough() {
   const z = camera.position.z;
   styles.forEach((y, s) => {
-    const a = alphaOf(tech.layers[solids[s].layer]), r = state.fade ? fadeRadius(s) : 0;
+    const a = connects(s) ? CONNECTOR_ALPHA : alphaOf(tech.layers[solids[s].layer]), r = state.fade ? fadeRadius(s) : 0;
+    const c = colorOf(s);
+    if (y.color !== c) { y.color = c; y.solid.color.set(c); y.glass.color.set(c); }
     const see = a < 1 || (r > 0 && z - solids[s].z1 * state.z < r);
     y.glass.opacity = a; y.fade.value = r;
     if (see !== y.see) { y.see = see; for (const p of y.pools) p.style(); }
@@ -780,7 +800,7 @@ function section() {
     hits.forEach((h, s) => {
       const q = solids[s];
       if (q.z1 <= q.z0) return;
-      col.set(tech.layers[q.layer].color).multiplyScalar(0.92);
+      col.set(colorOf(s)).multiplyScalar(0.92);
       // Well pieces overlap a little, or hairlines show between them.
       const knee = q.slopeFrom ?? q.z0, sloped = Math.abs(q.sidewall || 0) > 1e-6 && q.z1 > knee + 1e-12;
       const z0 = q.part ? q.z0 - 0.01 : q.z0;
@@ -1098,7 +1118,7 @@ function drawStrip() {
   g.fillStyle = '#4f545e'; g.fillRect(0, Y(-sti()), W, H);  // silicon
   hits.forEach((h, s) => {
     const q = solids[s];
-    g.fillStyle = tech.layers[q.layer].color;
+    g.fillStyle = colorOf(s);
     const knee = q.slopeFrom ?? q.z0, sloped = Math.abs(q.sidewall || 0) > 1e-6 && q.z1 > knee + 1e-12;
     for (const [a, b] of h) {
       if (!sloped) { g.fillRect(X(a), Y(q.z1), Math.max(X(b) - X(a), 0.5), Math.max(Y(q.z0) - Y(q.z1), 0.5)); continue; }

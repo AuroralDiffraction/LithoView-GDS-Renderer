@@ -92,6 +92,11 @@ pub struct SCell {
     pub cov: Vec<Cov>,
 }
 
+/// Exploded view: colour and opacity of contacts and vias, which become thin connectors
+/// between the layers they join. Faint, so that the metals lead.
+pub const CONNECTOR: [u8; 3] = [154, 163, 173];
+pub const CONNECTOR_ALPHA: f32 = 0.35;
+
 /// Exploded view: the plane under one rising group of layers.
 #[derive(Clone, Debug)]
 pub struct Plane {
@@ -232,6 +237,27 @@ impl Scene {
         }
         (lo - self.tech.substrate, hi)
     }
+    /// Exploded view: is this layer drawn as faint connectors (contacts and vias)?
+    pub fn connector(&self, layer: usize) -> bool {
+        self.explode.is_finite() && self.explode > 0.0 && matches!(self.tech.layers[layer].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via)
+    }
+    /// Colour of a layer in 3D views and sections: connectors are grey when exploded.
+    pub fn rgb3(&self, layer: usize) -> [u8; 3] {
+        if self.connector(layer) {
+            CONNECTOR
+        } else {
+            self.tech.rgb(layer)
+        }
+    }
+    /// Opacity of a layer in 3D views: connectors are faint when exploded.
+    pub fn alpha3(&self, layer: usize, translucent: bool) -> f32 {
+        if self.connector(layer) {
+            CONNECTOR_ALPHA
+        } else {
+            self.tech.alpha_in(layer, translucent)
+        }
+    }
+
     /// Exploded view: one plane per rising group, at the bottom of its bodies, in um and
     /// from the bottom up, for groups with solids in `mask`. Empty when not exploded.
     pub fn layer_planes(&self, mask: u64) -> Vec<Plane> {

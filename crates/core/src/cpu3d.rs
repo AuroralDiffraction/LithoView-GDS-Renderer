@@ -256,7 +256,7 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
                 continue;
             }
             let s = &sc.solids[p.solid as usize];
-            let (rgb, alpha) = (sc.tech.rgb(s.layer), sc.tech.alpha_in(s.layer, o.translucent));
+            let (rgb, alpha) = (sc.rgb3(s.layer), sc.alpha3(s.layer, o.translucent));
             let end = if s.foot_degenerate() { p.foot } else { p.all.end };
             let run = s.run_dbu(dbu);
             for t in m.idx[p.all.start as usize..end as usize].chunks_exact(3) {
@@ -286,7 +286,7 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
     items.boxes.par_iter().for_each(|(si, r, cov)| {
         let Some(clips) = active(r) else { return };
         let s = &sc.solids[*si as usize];
-        draw_box(&ras, &r.scale(dbu), s.z0 * zs, s.z1 * zs, sc.tech.rgb(s.layer), *cov * sc.tech.alpha_in(s.layer, o.translucent), &clips);
+        draw_box(&ras, &r.scale(dbu), s.z0 * zs, s.z1 * zs, sc.rgb3(s.layer), *cov * sc.alpha3(s.layer, o.translucent), &clips);
     });
 
     // Section faces on the cut planes, each clipped by the other planes.
@@ -308,7 +308,7 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
         s.slabs.par_iter().for_each(|b| {
             let n = planes[i].n * (b.solid as f64 * -1e-6 * o.camera.distance);
             let q = quad(s, b).map(|p| p + n);
-            let rgb = sc.tech.rgb(sc.solids[b.solid].layer);
+            let rgb = sc.rgb3(sc.solids[b.solid].layer);
             ras.poly(&q, shade(rgb, -planes[i].n, ras.basis.2), 1.0, &clips);
         });
     }

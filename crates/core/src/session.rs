@@ -531,6 +531,11 @@ mod tests {
         for (a, b) in flat.iter().zip(&s.scene.solids) {
             let lift = b.z0 - a.z0;
             let id = &tech.layers[a.layer].id;
+            if matches!(tech.layers[a.layer].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via) {
+                // Connectors stretch: they rise at least as far at the top as at the foot.
+                assert!(b.z1 - a.z1 >= lift - 1e-9 && b.z1 > b.z0, "{id} spans the gap");
+                continue;
+            }
             assert!((b.z1 - a.z1 - lift).abs() < 1e-9 && (b.slope_from - a.slope_from - lift).abs() < 1e-9, "{id} keeps its shape");
             match tech.lift(a.layer) {
                 None => assert_eq!(lift, 0.0, "{id} stays"),
@@ -546,7 +551,12 @@ mod tests {
         assert!((rise.last().unwrap() - spread).abs() < 1e-9);
         // Poly and source/drain are one group.
         assert_eq!(tech.lift(tech.index("poly").unwrap()), tech.lift(tech.index("n_sd").unwrap()));
+        // A via joins the metals below and above, as they have risen.
+        let top = |id: &str| s.scene.solids.iter().filter(|q| tech.layers[q.layer].id == id && q.z1 > q.z0).map(|q| q.z1).fold(f64::MIN, f64::max);
+        let bottom = |id: &str| s.scene.solids.iter().filter(|q| tech.layers[q.layer].id == id && q.z1 > q.z0).map(|q| q.z0).fold(f64::MAX, f64::min);
+        assert!((bottom("via1") - top("met1")).abs() < 1e-6 && (top("via1") - bottom("met2")).abs() < 1e-6, "via1 spans met1 to met2");
         let planes = s.scene.layer_planes(u64::MAX);
+        assert!(planes.iter().all(|p| !matches!(p.lift, Lift::Layer(l) if matches!(tech.layers[l].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via))), "connectors get no plane");
         assert_eq!(planes[0].short, "wells");
         assert_eq!(planes[1].short, "devices");
         s.scene.explode = 0.0;

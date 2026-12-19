@@ -31,7 +31,7 @@ target\release\lithoview-gui.exe layout.gds
 | Open the 3D view along the cut | *Cut 3D* (X). The side you look into stays |
 | Zoom the section | Wheel, drag; double-click resets |
 | See through layers | *Translucent* (T). The layer panel then shows an opacity slider per layer |
-| Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then contacts, metals and vias one gap per layer, each over a labelled plane. 1 spreads them over a height equal to the width of the layout |
+| Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
 | List shapes at a point | *Inspect* tool (I) |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
