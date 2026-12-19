@@ -1071,24 +1071,33 @@ fn rgba_png(w: usize, h: usize, px: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 /// Interactive page of the die: the material maps and the film colours as textures, and a
 /// shader that runs the same model as [`render`]. Drag to turn the die.
-pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
-    use base64::Engine;
-    let b64 = |v: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(v);
+/// A die shot packed as RGBA8 textures, for a GPU to shade (the HTML viewer and the
+/// desktop app): all the per-layer work is done here, once.
+pub struct Maps {
+    pub w: usize,
+    pub h: usize,
+    /// Visible share of each reflector, four layers per texture.
+    pub vis: Vec<Vec<u8>>,
+    /// Edge density, pad opening, grating strength along x and y.
+    pub aux: Vec<u8>,
+    /// Grating pitches ([`pitch_code`]) and the nitride offset ([`offset_code`]).
+    pub pitch: Vec<u8>,
+    /// Film colours, square-root coded: x over the cosine of the viewing angle, rows over
+    /// the offset, one block of rows per layer and the silicon last.
+    pub lut: (usize, usize, Vec<u8>),
+    pub lut_n: [usize; 2],
+}
+
+pub fn maps(shot: &Shot, lut: &Lut) -> Maps {
     let n = shot.w * shot.h;
-    // Visible shares, four layers per texture.
     let mut vis = vec![];
     for t in 0..shot.channels / 4 {
         let mut px = vec![0u8; n * 4];
         for i in 0..n {
             px[i * 4..i * 4 + 4].copy_from_slice(&shot.vis[i * shot.channels + t * 4..i * shot.channels + t * 4 + 4]);
         }
-        vis.push(format!("data:image/png;base64,{}", b64(rgba_png(shot.w, shot.h, &px)?)));
+        vis.push(px);
     }
-    let aux: Vec<u8> = shot.aux.iter().flatten().copied().collect();
-    let pitch: Vec<u8> = shot.pitch.iter().flatten().copied().collect();
-    // Film colours: x over the cosine, rows over the offset, one block of rows per layer
-    // and the silicon last. Square roots keep dark colours precise in 8 bits.
-    let lut = Lut::new(shot);
     let (lw, lh) = (lut.cos_n, lut.off_n * (shot.layers.len() + 1));
     let mut lpx = vec![255u8; lw * lh * 4];
     for layer in 0..=shot.layers.len() {
@@ -1102,6 +1111,33 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
             }
         }
     }
+    Maps {
+        w: shot.w,
+        h: shot.h,
+        vis,
+        aux: shot.aux.iter().flatten().copied().collect(),
+        pitch: shot.pitch.iter().flatten().copied().collect(),
+        lut: (lw, lh, lpx),
+        lut_n: [lut.cos_n, lut.off_n],
+    }
+}
+
+/// The studio lights as `[x, y, z, radius, r, g, b, length]`, camera space.
+pub fn light_table() -> Vec<[f64; 8]> {
+    lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2], l.length]).collect()
+}
+
+pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
+    use base64::Engine;
+    let b64 = |v: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(v);
+    let lut = Lut::new(shot);
+    let m = maps(shot, &lut);
+    let mut vis = vec![];
+    for px in &m.vis {
+        vis.push(format!("data:image/png;base64,{}", b64(rgba_png(shot.w, shot.h, px)?)));
+    }
+    let (aux, pitch) = (&m.aux, &m.pitch);
+    let (lw, lh, lpx) = (m.lut.0, m.lut.1, &m.lut.2);
     let meta = serde_json::json!({
         "title": sc.lib.cells[sc.top].name,
         "size": shot.size, "thickness": shot.thickness, "layers": shot.layers.len(),
@@ -1111,16 +1147,16 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "metal": shot.layers.iter().map(|l| l.metal).collect::<Vec<_>>(),
         "siliconTint": SILICON_TINT,
         "look": {"polyShare": POLY_SHARE, "base": BASE_LIGHT, "sheen": SHEEN, "rainbow": RAINBOW, "tint": TINT, "gloss": GLOSS, "matte": MATTE, "highlight": HIGHLIGHT, "satin": SATIN},
-        "lights": lights().iter().map(|l| [l.dir.x, l.dir.y, l.dir.z, l.radius, l.color[0], l.color[1], l.color[2], l.length]).collect::<Vec<_>>(),
+        "lights": light_table(),
         "iridescence": IRIDESCENCE,
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
         "spinning": {"opening": OPENING_SPIN, "damping": SPIN_DAMPING, "stop": SPIN_STOP},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),
         "textures": {
             "vis": vis,
-            "aux": format!("data:image/png;base64,{}", b64(rgba_png(shot.w, shot.h, &aux)?)),
-            "pitch": format!("data:image/png;base64,{}", b64(rgba_png(shot.w, shot.h, &pitch)?)),
-            "lut": format!("data:image/png;base64,{}", b64(rgba_png(lw, lh, &lpx)?)),
+            "aux": format!("data:image/png;base64,{}", b64(rgba_png(shot.w, shot.h, aux)?)),
+            "pitch": format!("data:image/png;base64,{}", b64(rgba_png(shot.w, shot.h, pitch)?)),
+            "lut": format!("data:image/png;base64,{}", b64(rgba_png(lw, lh, lpx)?)),
         },
     });
     let safe = |s: String| s.replace("</", "<\\/").replace("<!--", "<\\!--");

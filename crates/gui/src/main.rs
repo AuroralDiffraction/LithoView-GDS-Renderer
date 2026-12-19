@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod gpu;
+mod shotgpu;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
@@ -117,7 +118,6 @@ enum Done {
     Message(anyhow::Result<String>),
 }
 
-/// Realistic die shot mode of the 3D pane: material maps and the current pose.
 /// The realistic view tilts from lying back to facing down, never right over, degrees,
 /// slowing smoothly over `REAL_SOFT` degrees before either end.
 const REAL_TILT: [f64; 2] = [-85.0, 60.0];
@@ -129,6 +129,7 @@ fn tilt_by(t: f64, d: f64) -> f64 {
     t + d * (room.max(0.0) / REAL_SOFT).min(1.0)
 }
 
+/// Realistic die shot mode of the 3D pane: material maps and the current pose.
 struct Real {
     shot: std::sync::Arc<litho_core::shot::Shot>,
     lut: std::sync::Arc<litho_core::shot::Lut>,
@@ -142,16 +143,16 @@ struct Real {
     zoom: f64,
     vivid: f64,
     turning: bool,
-    tex: Option<egui::TextureHandle>,
-    /// What the texture shows, and whether at full quality.
-    key: String,
-    full: bool,
+    /// The die's material maps ready to upload, then on the GPU.
+    maps: Option<shotgpu::Prepared>,
+    gpu: Option<shotgpu::ShotGpu>,
 }
 
 impl Real {
     fn new(sc: &litho_core::scene::Scene) -> Real {
         let shot = litho_core::shot::Shot::build(sc, 2048);
         let lut = litho_core::shot::Lut::new(&shot);
+        let maps = shotgpu::prepare(&shot, &lut);
         let o = litho_core::shot::ShotOpts::default();
         Real {
             shot: shot.into(),
@@ -164,9 +165,8 @@ impl Real {
             zoom: 1.0,
             vivid: o.vivid,
             turning: false,
-            tex: None,
-            key: String::new(),
-            full: false,
+            maps: Some(maps),
+            gpu: None,
         }
     }
     fn pose(&mut self, spin: f64, tilt: f64, turn: f64) {
@@ -182,6 +182,8 @@ struct Doc {
     /// Realistic die shot in the 3D pane.
     realistic: bool,
     real: Option<Real>,
+    /// The material maps being made in the background.
+    real_job: Option<std::sync::mpsc::Receiver<Real>>,
     /// Colour palette in use, by its short name, and the stack's own colours to go back to.
     palette: &'static str,
     pdk_colors: Vec<String>,
@@ -294,6 +296,7 @@ impl Doc {
         Doc {
             realistic: false,
             real: None,
+            real_job: None,
             palette: "pdk",
             pdk_colors: s.scene.tech.layers.iter().map(|l| l.color.clone()).collect(),
             center: e.center(),
@@ -1369,7 +1372,7 @@ impl App {
         if d.realistic {
             // The GPU pane is not drawn, so it has nothing pending.
             self.p3.pending = false;
-            real_view(d, ui, rect, &resp);
+            real_view(d, ui, rect, &resp, rs);
             return;
         }
         let dbu = d.s.scene.dbu();
@@ -1546,10 +1549,30 @@ impl App {
 
 /// The 3D pane as a realistic die shot. Drag turns the die about the screen axes, the
 /// wheel zooms; the image is rendered on the CPU, coarsely while it moves.
-fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response) {
-    use litho_core::shot::{render_rot, ShotOpts};
+fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response, rs: &egui_wgpu::RenderState) {
+    use litho_core::shot::ShotOpts;
     if d.real.is_none() {
-        d.real = Some(Real::new(&d.s.scene));
+        // Made once, in the background, so the window stays responsive.
+        if let Some(rx) = &d.real_job {
+            if let Ok(r) = rx.try_recv() {
+                d.real = Some(r);
+                d.real_job = None;
+            }
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (sc, ctx) = (d.s.scene.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Real::new(&sc));
+                ctx.request_repaint();
+            });
+            d.real_job = Some(rx);
+        }
+        if d.real.is_none() {
+            let paint = ui.painter_at(rect);
+            paint.rect_filled(rect, 0.0, Color32::from_rgb(12, 13, 18));
+            paint.text(rect.center(), Align2::CENTER_CENTER, "Preparing the die shot…", FontId::proportional(15.0), Color32::from_gray(200));
+            return;
+        }
     }
     let r = d.real.as_mut().unwrap();
     let mut moving = false;
@@ -1598,31 +1621,22 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
         moving = true;
         ui.ctx().request_repaint();
     }
+    if moving {
+        ui.ctx().request_repaint();
+    }
+    // Shaded on the GPU from material maps made once, at the pane's full resolution.
     let ppp = ui.ctx().pixels_per_point();
-    let (w, h) = ((rect.width() * ppp) as usize, (rect.height() * ppp) as usize);
-    // Coarse while moving; full size with smoothing once still.
-    let full = !moving && !resp.dragged();
-    let scale = if full { 1 } else { 2 };
+    let size = ((rect.width() * ppp) as u32, (rect.height() * ppp) as u32);
     let rot = r.rot();
-    let key = format!("{:?} {} {} {} {} {}", rot.to_cols_array(), r.zoom, r.vivid, w, h, scale);
-    if key != r.key || (full && !r.full) || r.tex.is_none() {
-        let o = ShotOpts { width: (w / scale).max(16), height: (h / scale).max(16), aa: if full { 2 } else { 1 }, zoom: r.zoom, vivid: r.vivid, ..Default::default() };
-        let img = render_rot(&r.shot, &r.lut, &o, rot);
-        let ci = egui::ColorImage::from_rgb([img.w, img.h], img.px.as_flattened());
-        match &mut r.tex {
-            Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
-            None => r.tex = Some(ui.ctx().load_texture("die-shot", ci, egui::TextureOptions::LINEAR)),
-        }
-        r.key = key;
-        r.full = full;
-        if !full {
-            ui.ctx().request_repaint();
+    if r.gpu.is_none() {
+        if let Some(m) = r.maps.take() {
+            r.gpu = Some(shotgpu::ShotGpu::new(rs, &r.shot, &m));
         }
     }
+    let Some(g) = r.gpu.as_mut() else { return };
+    let id = g.draw(rs, size, &shotgpu::View { rot, zoom: r.zoom, vivid: r.vivid, bg: ShotOpts::default().background });
     let paint = ui.painter_at(rect);
-    if let Some(t) = &r.tex {
-        paint.image(t.id(), rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-    }
+    paint.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "3D");
     if resp.hovered() {
         tag(&paint, rect.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, "Drag to turn the die, wheel to zoom, double-click to reset");

@@ -92,7 +92,7 @@ It looks like an enhanced die shot. It's built on the optics of the stack but tu
 
 The die has a scribe border, a seal ring, sawn edges, and a ground back with the arcs of the grinding wheel. `--vivid` sets the colour saturation (default 1.8). `--spin`, `--tilt` and `--turn` place the die. `--texture` sets the detail of the material maps (2048 texels on the long side by default).
 
-In the desktop viewer, press *Realistic* at the top of the 3D pane. Drag to turn the die and use the wheel to zoom. *Export* writes the same PNG, GIF and HTML.
+In the desktop viewer, press *Realistic* at the top of the 3D pane. The material maps are made once in the background, then the die is shaded on the GPU with the same model as the HTML page. Drag sideways to turn the die (flick it to spin), up and down to tilt it, and use the wheel to zoom. *Export* writes the same PNG, GIF and HTML.
 
 ## Use from an AI agent
 
