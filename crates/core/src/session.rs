@@ -589,6 +589,36 @@ mod tests {
     }
 
     #[test]
+    fn view3d_draws_exploded_planes() {
+        use crate::cpu3d::{default_camera, render, Opts3d};
+        let mut s = demo(4, 4);
+        let shot = |s: &Session| {
+            let sc = &s.scene;
+            let o = Opts3d {
+                width: 320,
+                height: 240,
+                camera: default_camera(sc, u64::MAX, None, 30.0, 35.0, 1.0, 320.0 / 240.0),
+                background: [0, 0, 0],
+                mask: u64::MAX,
+                min_px: 3.0,
+                aa: 1,
+                substrate: false,
+                translucent: false,
+                region: None,
+                cut: None,
+            };
+            render(sc, &o)
+        };
+        s.scene.explode = 0.6;
+        s.scene.restack();
+        assert!(s.scene.layer_planes(u64::MAX).len() >= 3);
+        let img = shot(&s);
+        // The sheets tint the black backdrop with their slate grey; nothing else is grey there.
+        let grey = img.px.iter().filter(|p| p[0] > 4 && p[0] < 60 && p[0].abs_diff(p[2]) < 12 && p[1].abs_diff(p[2]) < 12).count();
+        assert!(grey > 320 * 240 / 20, "planes drawn ({grey} grey pixels)");
+    }
+
+    #[test]
     fn die_has_a_back_side() {
         let mut s = demo(4, 4);
         let all = u64::MAX;
