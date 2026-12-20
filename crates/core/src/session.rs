@@ -691,7 +691,7 @@ mod tests {
         let s = demo(128, 128);
         let o = |min_px| Opts2d {
             width: 200, height: 200, region: None, background: [0; 3],
-            mask: s.mask(&["li".into()], &[], true).unwrap(), min_px, decorations: false,
+            mask: s.mask(&["li".into()], &[], true).unwrap(), min_px, decorations: false, pins: false,
         };
         let sum = |i: crate::image::Image| i.px.iter().map(|p| p[0] as f64).sum::<f64>();
         let (a, b) = (sum(render(&s.scene, &o(0.0))), sum(render(&s.scene, &o(3.0))));

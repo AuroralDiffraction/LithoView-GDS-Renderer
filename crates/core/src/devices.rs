@@ -732,7 +732,7 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
             name: lib.cells[c].name.clone(),
             sets: d.shapes(c, &clusters[c], &variants[c][v], default),
             refs: refs[c][v].iter().map(|(r, id)| Ref { cell: first[r.cell as usize] + id, ..r.clone() }).collect(),
-            labels: vec![],
+            labels: lib.cells[c].labels.clone(),
         })
         .collect();
 

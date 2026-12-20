@@ -38,9 +38,12 @@ Started without a file, it offers two built-in examples to try:
 | See through layers | *Translucent* (T). The layer panel then shows an opacity slider per layer |
 | See it as a real die | *Realistic* at the top of the 3D pane; see [Die shots](#die-shots) |
 | Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
+| Show pins and text | *Labels* (L). The text labels of the cell being viewed, not those of the cells placed in it, in the top and 3D views and in the exported top view. Each sits on the layer it labels, in that layer's colour, and hides with it. Choose another cell in the cell list to see its pins |
 | List shapes at a point | Click in the top view. Esc closes the list |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
+
+![Pin labels of the OTA in the top and 3D views](docs/labels.png)
 
 ![Exploded view of the OTA: wells, devices and each metal over a labelled plane](docs/exploded.png)
 
@@ -53,6 +56,7 @@ Coordinates are micrometres. Any common layer name works: `met1`, `M1`, `MET1`, 
 ```powershell
 lithoview info chip.gds
 lithoview top chip.gds -o top.png --region 60,60,80,74 --layers met*,via*
+lithoview top chip.gds -o pins.png --pins --cell sky130_fd_sc_hd__mux4_2
 lithoview section chip.gds -o cut.svg --line 60,62,80,62
 lithoview view3d chip.gds -o view.png --region 60,60,72,70 --cut 60,64,72,64
 lithoview view3d chip.gds -o inside.png --translucent --opacity met1=0.1,poly=0.8
@@ -121,7 +125,7 @@ In the desktop viewer, press *Realistic* at the top of the 3D pane. The material
 claude mcp add lithoview -- C:\projects\LithoAwareGDSIIRenderer\target\release\lithoview.exe mcp
 ```
 
-The agent can open a layout, look at it (`view_top`, `view_section`, `view_3d` return images), measure it (`query_region`, or `view_section` with `data: true`), change the stack and opacities (`set_layers`) and write models (`export_model`).
+The agent can open a layout, look at it (`view_top`, `view_section`, `view_3d` return images), measure it (`query_region`, or `view_section` with `data: true`), read the pins of the current cell (`list_pins`, or `view_top` with `pins: true`), change the stack and opacities (`set_layers`) and write models (`export_model`).
 
 ## From masks to devices
 
