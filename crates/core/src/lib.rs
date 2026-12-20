@@ -21,6 +21,7 @@ pub mod region;
 pub mod scene;
 pub mod section;
 pub mod session;
+pub mod shot;
 pub mod tech;
 pub mod walk;
 

@@ -84,6 +84,36 @@ pub fn fill_alpha(k: Kind) -> f32 {
     }
 }
 
+/// Exact area coverage (0 to 1) of the solids in `mask` over a `w` x `h` raster that shows
+/// `view.rect`, rows from the top. Overlapping shapes count once.
+pub fn coverage(sc: &Scene, view: &View2, w: usize, h: usize, mask: u64, min_px: f64) -> Vec<f32> {
+    const BAND: usize = 64;
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(BAND * w).enumerate().for_each(|(bi, rows)| {
+        let y0 = bi * BAND;
+        let n = rows.len() / w;
+        let hh = n + 2;
+        let k = view.px_per_dbu;
+        let to_px = Xf { a: k, b: 0.0, c: 0.0, d: -k, tx: -view.rect.x0 * k, ty: view.rect.y1 * k - (y0 as f64 - 1.0) };
+        let top = view.rect.y1 - (y0 as f64 - 1.0) / k;
+        let v = View2 { rect: Rect::new(view.rect.x0, top - hh as f64 / k, view.rect.x1, top), px_per_dbu: k };
+        let mut b = Band { sc, to_px, w, h: hh, acc: vec![0.0; (w + 2) * hh], mask, used: false };
+        walk(sc, &v, mask, min_px, &mut b);
+        if !b.used {
+            return;
+        }
+        let stride = w + 2;
+        for (y, row) in b.acc.chunks_exact_mut(stride).enumerate().skip(1).take(n) {
+            let mut acc = 0.0;
+            for (x, a) in row.iter().take(w).enumerate() {
+                acc += *a;
+                rows[(y - 1) * w + x] = if acc < 0.003 { 0.0 } else { acc.min(1.0) };
+            }
+        }
+    });
+    out
+}
+
 fn band(sc: &Scene, o: &Opts2d, view: &View2, y0: usize, n: usize, out: &mut [[u8; 3]]) {
     let w = o.width;
     // One extra row on each side so that outlines do not depend on the band split.

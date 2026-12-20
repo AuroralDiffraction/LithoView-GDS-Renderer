@@ -22,8 +22,13 @@ This gives two programs in `target/release`: `lithoview` (command line and MCP s
 target\release\lithoview-gui.exe layout.gds
 ```
 
+Started without a file, it offers two built-in examples to try:
+
+<img src="docs/start-screen.png" alt="Start screen with the two examples" width="480">
+
 | Action | How |
 |---|---|
+| Try it out | *Examples* (or the buttons on the start screen) opens a built-in layout: a UART controller (digital) or a telescopic-cascode OTA (analog), both SKY130 |
 | Move in 3D | Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom to the cursor, double-click to centre, WASD + Q/E to travel |
 | Move in the top view | Drag, wheel |
 | Jump elsewhere | Click or drag in the overview map, bottom left. White is the top view, blue the 3D view, yellow the section line, which can be dragged there too |
@@ -31,10 +36,13 @@ target\release\lithoview-gui.exe layout.gds
 | Open the 3D view along the cut | *Cut 3D* (X). The side you look into stays |
 | Zoom the section | Wheel, drag; double-click resets |
 | See through layers | *Translucent* (T). The layer panel then shows an opacity slider per layer |
+| See it as a real die | *Realistic* at the top of the 3D pane; see [Die shots](#die-shots) |
 | Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
 | List shapes at a point | Click in the top view. Esc closes the list |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
+
+![Exploded view of the OTA: wells, devices and each metal over a labelled plane](docs/exploded.png)
 
 The 3D view turns around the surface in the middle of the view, and panning keeps the grabbed point under the cursor. The camera stays above the wafer and outside the silicon. Layers close to it fade, down to 12 % opacity, and zooming continues through them to the devices. *3D options* turns this off.
 
@@ -73,6 +81,37 @@ For a cut view, press *Along X* or *Along Y* under *Cross section* (X toggles it
 *Translucent layers* (T) works as in the desktop viewer; `--translucent` makes the file start that way.
 
 The page never waits for the layout. Shapes are placed in short slices between frames, starting at the centre of the view. Switching a layer off is immediate; switching it on fills it in from there outwards.
+
+### Die shots
+
+`lithoview shot` renders the whole chip as a real die looks under a camera, instead of layer colours:
+
+![Die shots of the OTA, an SRAM macro and the UART](docs/die-shots.png)
+
+```powershell
+lithoview shot chip.gds -o die.png
+lithoview shot chip.gds -o die.gif            # turning once
+lithoview shot chip.gds -o die.html           # turn it with the mouse
+lithoview shot chip.gds -o face.png --tilt 0 --turn 0 --vivid 1
+```
+
+<img src="docs/die-shot.gif" alt="The OTA die turning" width="320" align="right">
+
+It looks like an enhanced die shot. It's built on the optics of the stack but tuned to look clean:
+- **Colour per area.** Each layer that shows from above has a die-shot hue: pale gold top metal, blue, teal, magenta and olive lower metals, copper-coloured poly and dark green silicon. These hues are blended with the thin-film interference colour of the nitride and oxide above it. The top films get thinner where the metal is dense, because polishing erodes it more, so blocks of different density take on clouds of different colour.
+- **Rainbow metal, dark glossy silicon.** Metal is bare and shiny, and its reflection runs through the spectrum as the die turns, in soft bands broken up by the film clouds. Where the metal is dense and regular, it also acts as a grating and throws diffraction rainbows. Silicon and poly stay dark, with only a soft reflection of the lights.
+- **Strip lights.** The studio lights are tall, narrow vertical softboxes, so they show as bars in the reflections. The main one is placed so that reflections are strongest with the die facing you straight on.
+
+The die has a scribe border, a seal ring, sawn edges, and a ground back with the arcs of the grinding wheel. It stands level, nearly face-on (tilt -13°, turned 17°) unless `--spin`, `--tilt` and `--turn` say otherwise. `--vivid` sets the colour saturation (default 1.8). `--texture` sets the detail of the material maps (2048 texels on the long side by default).
+
+The die turns slowly by itself, on a speed curve: about 10° per second with the front towards you, speeding up to 150° per second round the back, so most of the time shows the front. The GIF follows the same curve. In the HTML page and the desktop app:
+- Drag sideways to turn the die freely; flick it to spin it. When you let go, it eases back to its own slow turn. *Turn* (Space in the page) stops and starts it.
+- Drag up and down to tilt it, from lying back to facing down. It slows near either end instead of stopping hard.
+- Wheel zooms, double-click returns to the starting view. *Angled*, *Front* and *Back* jump to fixed views.
+
+In the desktop viewer, press *Realistic* at the top of the 3D pane. The material maps (the visible share of each layer, edges, pads, gratings and film colours) are made once in the background; the die is then shaded on the GPU with the same model as the HTML page, at full frame rate. *Export* writes the same PNG, GIF and HTML.
+
+![The desktop viewer in Realistic mode](docs/gui-realistic.png)
 
 ## Use from an AI agent
 
