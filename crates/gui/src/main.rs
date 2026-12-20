@@ -98,11 +98,38 @@ fn main() -> eframe::Result {
     )
 }
 
-/// Layouts built into the app for trying it out: title, what it is, file name, contents.
-const EXAMPLES: [(&str, &str, &str, &[u8]); 2] = [
-    ("UART controller", "Digital, SKY130: standard cells placed and routed", "uart_top.gds", include_bytes!("../../../assets/examples/uart_top.gds")),
-    ("Telescopic-cascode OTA", "Analog, SKY130: a fully differential amplifier", "tele_ota.gds", include_bytes!("../../../assets/examples/tele_ota.gds")),
+/// Layouts built into the app for trying it out: title, what it is, its kind, file name,
+/// contents.
+const EXAMPLES: [(&str, &str, &str, &str, &[u8]); 2] = [
+    ("UART controller", "Standard cells, placed and routed · SKY130", "Digital", "uart_top.gds", include_bytes!("../../../assets/examples/uart_top.gds")),
+    ("Telescopic-cascode OTA", "Fully differential amplifier · SKY130", "Analog", "tele_ota.gds", include_bytes!("../../../assets/examples/tele_ota.gds")),
 ];
+
+/// One example on the start screen, as a card; true when clicked.
+fn example_card(ui: &mut egui::Ui, title: &str, what: &str, kind: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(400.0, 62.0), Sense::click());
+    let hover = resp.hovered();
+    let p = ui.painter_at(rect.expand(1.0));
+    p.rect(
+        rect,
+        8.0,
+        if hover { Color32::from_rgb(40, 44, 54) } else { Color32::from_rgb(28, 31, 38) },
+        Stroke::new(1.0, if hover { Color32::from_rgb(90, 130, 190) } else { Color32::from_rgb(52, 57, 68) }),
+        egui::StrokeKind::Inside,
+    );
+    let left = rect.left() + 18.0;
+    p.text(Pos2::new(left, rect.top() + 12.0), Align2::LEFT_TOP, title, FontId::proportional(15.5), Color32::from_gray(238));
+    p.text(Pos2::new(left, rect.bottom() - 12.0), Align2::LEFT_BOTTOM, what, FontId::proportional(12.5), Color32::from_gray(150));
+    // The kind as a small tag on the right.
+    let g = p.layout_no_wrap(kind.into(), FontId::proportional(11.5), Color32::from_rgb(170, 200, 240));
+    let tag = Align2::RIGHT_CENTER.anchor_size(Pos2::new(rect.right() - 16.0, rect.center().y), g.size() + Vec2::new(16.0, 6.0));
+    p.rect_filled(tag, 9.0, Color32::from_rgb(34, 52, 78));
+    p.galley(tag.center() - g.size() / 2.0, g, Color32::WHITE);
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Layout {
@@ -375,7 +402,7 @@ impl Doc {
 impl App {
     /// Opens one of the built-in [`EXAMPLES`].
     fn load_example(&mut self, i: usize, ctx: &egui::Context) {
-        let (title, _, name, data) = EXAMPLES[i];
+        let (title, _, _, name, data) = EXAMPLES[i];
         self.status = format!("Opening the example {title} ...");
         self.run(ctx, move || Done::Opened(Box::new(litho_core::gds::Library::parse(data).and_then(|lib| Session::from_library(name.into(), lib, &OpenOpts::default())))));
     }
@@ -1866,18 +1893,17 @@ impl eframe::App for App {
                 let ctx = ui.ctx().clone();
                 let busy = self.job.is_some();
                 ui.vertical_centered(|ui| {
-                    ui.add_space((ui.available_height() * 0.5 - if busy { 12.0 } else { 90.0 }).max(0.0));
-                    ui.label(egui::RichText::new(&self.status).size(17.0));
+                    ui.add_space((ui.available_height() * 0.5 - if busy { 12.0 } else { 110.0 }).max(0.0));
+                    ui.label(egui::RichText::new(&self.status).size(18.0).color(Color32::from_gray(220)));
                     if !busy {
-                        ui.add_space(22.0);
-                        ui.label(egui::RichText::new("or try out an example:").size(14.0).weak());
-                        ui.add_space(8.0);
-                        for (i, (title, what, ..)) in EXAMPLES.iter().enumerate() {
-                            let b = egui::Button::new(egui::RichText::new(format!("{title}\n{what}")).size(14.0)).min_size(Vec2::new(340.0, 46.0));
-                            if ui.add(b).clicked() {
+                        ui.add_space(34.0);
+                        ui.label(egui::RichText::new("OR TRY OUT AN EXAMPLE").size(11.5).color(Color32::from_gray(120)));
+                        ui.add_space(10.0);
+                        for (i, (title, what, kind, ..)) in EXAMPLES.iter().enumerate() {
+                            if example_card(ui, title, what, kind) {
                                 self.load_example(i, &ctx);
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(10.0);
                         }
                     }
                 });
