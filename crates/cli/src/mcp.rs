@@ -52,7 +52,7 @@ fn tools() -> Value {
             json!({"region": region, "cut": line, "azimuth": number("Degrees; 0 looks along +y"), "elevation": number("Degrees above the wafer"),
                 "zoom": number("1 fits the region"), "z_scale": number("Vertical exaggeration"), "explode": number("Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout"), "substrate": boolean("Translucent silicon, default true"), "translucent": boolean("See through wires and vias to the devices below; opacities come from set_layers"),
                 "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
-        tool("query_region", "Polygons touching a region, with layer, source cell, z range and points in um.",
+        tool("query_region", "Polygons touching a region, with layer, source cell, z range and points in um, and the placed blocks (cell instances) under its centre, outermost first.",
             json!({"region": region, "layers": layers, "hide": hide, "limit": int("Default 200")}), json!(["region"]), true),
         tool("export_model", "Write a file: .glb, .obj, .stl (3D model) or .html (interactive three.js viewer).",
             json!({"output": string("Output path; the extension selects the format"), "region": region, "layers": layers, "hide": hide,

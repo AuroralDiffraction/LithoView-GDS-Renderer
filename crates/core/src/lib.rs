@@ -6,6 +6,7 @@
 //! -> [`walk`] (view-dependent traversal) -> renderers and exporters.
 //! The hierarchy is never flattened in memory.
 
+pub mod blocks;
 pub mod cpu2d;
 pub mod cpu3d;
 pub mod devices;

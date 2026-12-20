@@ -39,11 +39,14 @@ Started without a file, it offers two built-in examples to try:
 | See it as a real die | *Realistic* at the top of the 3D pane; see [Die shots](#die-shots) |
 | Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
 | Show pins and text | *Labels* (L). The text labels of the cell being viewed, not those of the cells placed in it, in the top and 3D views and in the exported top view. Each sits on the layer it labels, in that layer's colour, and hides with it. Choose another cell in the cell list to see its pins |
+| See which block is where | Point at a block (a placed cell) in the top or 3D view: it is outlined and its cell name and size are shown, with the blocks nested inside it at that point. A block in an array also shows its column and row |
+| Open a block | Double-click it in the top view, or Ctrl+double-click in the 3D view, to make it the viewed cell. *Up to …* at the top of the top view, or Backspace, goes back to the cell it was opened from |
 | List shapes at a point | Click in the top view. Esc closes the list |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
 
 ![Pin labels of the OTA in the top and 3D views](docs/labels.png)
+<img src="docs/blocks.png" alt="A transistor block of the OTA outlined in the 3D view, with its name" width="480">
 
 ![Exploded view of the OTA: wells, devices and each metal over a labelled plane](docs/exploded.png)
 
@@ -66,6 +69,7 @@ lithoview export chip.gds -o block.glb --region 60,60,72,70
 lithoview query chip.gds --region 60,60,61,61 --layers M1
 ```
 
+- `query` also lists the placed blocks under the centre of the region, outermost first.
 - `section` also writes `.json` with exact slabs (layer, start, end, bottom, top).
 - `export` writes `.html` (interactive, offline, three.js), `.glb` (best for Blender), `.obj` or `.stl`.
 - Large GLB files share one mesh between all placements of a cell. `--instancing merged` gives one object per layer instead.
