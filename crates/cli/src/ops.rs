@@ -294,3 +294,48 @@ pub fn pins(s: &Session) -> Result<Value> {
         .collect();
     Ok(json!({"cell": sc.lib.cells[sc.top].name, "pins": pins}))
 }
+
+/// Nets of the viewed cell: a summary of the named ones, or one net by `net` (name) or
+/// `at` (point in um), with the pins of placed cells it reaches.
+pub fn nets(s: &Session, a: &Value) -> Result<Value> {
+    let sc = &s.scene;
+    let list = sc.nets();
+    let k = sc.dbu();
+    let limit = num(a, "limit")?.unwrap_or(100.0) as usize;
+    let u = |v: f64| (v * k * 1e6).round() / 1e6;
+    let layers = |n: usize| list.layers(sc, n).iter().map(|&l| sc.tech.layers[l].id.clone()).collect::<Vec<_>>();
+    let brief = |n: usize| {
+        let net = &list.nets[n];
+        let b = net.bbox;
+        json!({"net": net.label(n), "aliases": net.aliases, "shapes": net.shapes.len(), "layers": layers(n),
+               "pins": net.pins.len(), "bbox_um": [u(b.x0), u(b.y0), u(b.x1), u(b.y1)]})
+    };
+    let one = |n: usize| {
+        let mut v = brief(n);
+        let pins = &list.nets[n].pins;
+        v["pins"] = json!(pins.iter().take(limit).map(|p| json!({"cell": p.cell, "pin": p.pin, "at_um": [u(p.at.0), u(p.at.1)]})).collect::<Vec<_>>());
+        v["pins_total"] = json!(pins.len());
+        v
+    };
+    if let Some(name) = a["net"].as_str() {
+        let n = list.find(name).ok_or_else(|| anyhow!("no net named {name}"))?;
+        return Ok(one(n));
+    }
+    if let Some([x, y]) = arr::<2>(a, "at")? {
+        let mask = s.mask(&strings(a, "layers"), &strings(a, "hide"), true)?;
+        let Some(i) = list.shape_at(sc, x / k, y / k, None, mask) else {
+            return Ok(json!({"net": null, "note": "no conductor at this point"}));
+        };
+        let shape = &list.shapes[i];
+        let mut v = one(shape.net as usize);
+        v["layer"] = json!(sc.tech.layers[sc.solids[shape.solid as usize].layer].id);
+        v["cell"] = json!(sc.lib.cells[shape.cell as usize].name);
+        v["blocks"] = json!(sc.blocks_at(x / k, y / k).iter().map(|b| b.name.clone()).collect::<Vec<_>>());
+        return Ok(v);
+    }
+    let mut named: Vec<usize> = (0..list.nets.len()).filter(|&n| list.nets[n].name.is_some()).collect();
+    named.sort_by(|&a, &b| list.nets[a].name.cmp(&list.nets[b].name));
+    Ok(json!({"cell": sc.lib.cells[sc.top].name, "shapes": list.shapes.len(), "nets": list.nets.len(),
+              "named": named.iter().map(|&n| brief(n)).collect::<Vec<_>>(),
+              "unnamed": list.nets.len() - named.len()}))
+}

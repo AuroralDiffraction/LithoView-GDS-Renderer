@@ -39,11 +39,18 @@ Started without a file, it offers two built-in examples to try:
 | See it as a real die | *Realistic* at the top of the 3D pane; see [Die shots](#die-shots) |
 | Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
 | Show pins and text | *Labels* (L). The text labels of the cell being viewed, not those of the cells placed in it, in the top and 3D views and in the exported top view. Each sits on the layer it labels, in that layer's colour, and hides with it. Choose another cell in the cell list to see its pins |
-| List shapes at a point | Click in the top view. Esc closes the list |
+| See which block is where | Point at a block (a placed cell) in the top or 3D view: it is outlined and its cell name and size are shown, with the blocks nested inside it at that point. A block in an array also shows its column and row |
+| Open a block | Double-click it in the top view, or Ctrl+double-click in the 3D view, to make it the viewed cell. *Up to …* at the top of the top view, or Backspace, goes back to the cell it was opened from |
+| See what a wire is | Point at it in the top or 3D view: its layer, its net and the cell it is drawn in, above the block it lies in. Nets are found in the background when a layout or cell is opened |
+| Follow a net | Click a wire, in either view. Its net lights up through every layer, down to the transistors, and the rest dims. A panel lists its layers and the pins of placed cells it reaches. Click elsewhere or press Esc to clear |
+| List shapes at a point | Click in the top view where there is no wire. Esc closes the list |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
 | Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
 
 ![Pin labels of the OTA in the top and 3D views](docs/labels.png)
+![The OTA's outp net selected: it runs from the PMOS and cascode drains to the gate of the common-mode sense transistor](docs/nets.png)
+
+<img src="docs/blocks.png" alt="A transistor block of the OTA outlined in the 3D view, with its name" width="480">
 
 ![Exploded view of the OTA: wells, devices and each metal over a labelled plane](docs/exploded.png)
 
@@ -64,8 +71,13 @@ lithoview view3d chip.gds -o exploded.png --explode 1.5 -z 3
 lithoview export chip.gds -o chip.html
 lithoview export chip.gds -o block.glb --region 60,60,72,70
 lithoview query chip.gds --region 60,60,61,61 --layers M1
+lithoview nets chip.gds
+lithoview nets chip.gds --net clk
+lithoview nets chip.gds --at 60.2,61.5 --layers met1
 ```
 
+- `query` also lists the placed blocks under the centre of the region, outermost first.
+- `nets` lists the nets named by the cell's labels; `--net` or `--at` gives one net with its layers and the pins of placed cells it reaches. See [Connectivity](#connectivity).
 - `section` also writes `.json` with exact slabs (layer, start, end, bottom, top).
 - `export` writes `.html` (interactive, offline, three.js), `.glb` (best for Blender), `.obj` or `.stl`.
 - Large GLB files share one mesh between all placements of a cell. `--instancing merged` gives one object per layer instead.
@@ -125,7 +137,7 @@ In the desktop viewer, press *Realistic* at the top of the 3D pane. The material
 claude mcp add lithoview -- C:\projects\LithoAwareGDSIIRenderer\target\release\lithoview.exe mcp
 ```
 
-The agent can open a layout, look at it (`view_top`, `view_section`, `view_3d` return images), measure it (`query_region`, or `view_section` with `data: true`), read the pins of the current cell (`list_pins`, or `view_top` with `pins: true`), change the stack and opacities (`set_layers`) and write models (`export_model`).
+The agent can open a layout, look at it (`view_top`, `view_section`, `view_3d` return images), measure it (`query_region`, or `view_section` with `data: true`), read the pins of the current cell (`list_pins`, or `view_top` with `pins: true`), trace nets (`list_nets`), change the stack and opacities (`set_layers`) and write models (`export_model`).
 
 ## From masks to devices
 
@@ -141,6 +153,21 @@ Active and implant layers are masks, not material. They say where trenches are e
 | Trench isolation | Everything outside active |
 
 Poly blocks the implant, so source and drain end at the gate. The masks themselves can be shown in the top view (*Masks* in the layer panel).
+
+## Connectivity
+
+Nets are traced in the viewed cell, through every placed cell:
+
+- Metals, poly, source/drain and tap regions, MiM plates and pads conduct.
+- Shapes on one of these layers join where they overlap or touch.
+- A contact or via joins what it lands on and what lands on it. The device step has already decided whether a contact lands on poly or on diffusion, so a gate contact never reaches the diffusion beside it.
+- Channels and wells do not conduct here. The source and drain of a transistor are therefore separate nets, and a tap does not join its well.
+
+Labels of the viewed cell name the nets. Labels inside placed cells (standard-cell pins such as `A1`, transistor terminals such as `D0`) become the pins a net reaches.
+
+On the examples, each port lands on a net of its own, and labels with the same text never end up on different nets. The UART (258 k shapes) takes under a second.
+
+This is a layout view of connectivity, not LVS. It does not compare against a netlist. It does not see devices other than transistors, or resistors drawn as poly.
 
 ## The process stack
 

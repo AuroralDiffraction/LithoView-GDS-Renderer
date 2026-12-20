@@ -265,6 +265,22 @@ enum Cmd {
         #[arg(long, default_value_t = 200)]
         limit: usize,
     },
+    /// Nets of the cell: the named ones, or one net by name or point, with the pins it reaches
+    Nets {
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        sel: Select,
+        /// Net name (a label of the cell) or netN
+        #[arg(long)]
+        net: Option<String>,
+        /// Point x,y in um: the net of the topmost conductor there (of the selected layers)
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
+        /// Most pins to list
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
     /// Show or check process stacks
     Tech {
         /// Built-in name or JSON file; prints the JSON so it can be edited and passed to --tech
@@ -457,6 +473,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Query { src, sel, region: r, limit } => {
             let a = args(&sel, None, json!({"region": parse_region(&r)?, "limit": limit}));
             println!("{}", ops::query(&src.open()?, &a)?);
+        }
+        Cmd::Nets { src, sel, net, at, limit } => {
+            let at = match at {
+                Some(p) => {
+                    let v: Vec<f64> = p.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>().map_err(|_| anyhow::anyhow!("--at takes x,y"))?;
+                    anyhow::ensure!(v.len() == 2, "--at takes x,y");
+                    json!(v)
+                }
+                None => Value::Null,
+            };
+            let a = args(&sel, None, json!({"net": net, "at": at, "limit": limit}));
+            println!("{}", serde_json::to_string_pretty(&ops::nets(&src.open()?, &a)?)?);
         }
         Cmd::Tech { name: None } => println!("{}", builtin_names().join("\n")),
         Cmd::Tech { name: Some(n) } => println!("{}", serde_json::to_string_pretty(&Tech::load(&n)?)?),

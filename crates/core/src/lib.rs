@@ -6,6 +6,7 @@
 //! -> [`walk`] (view-dependent traversal) -> renderers and exporters.
 //! The hierarchy is never flattened in memory.
 
+pub mod blocks;
 pub mod cpu2d;
 pub mod cpu3d;
 pub mod devices;
@@ -16,6 +17,7 @@ pub mod html;
 pub mod image;
 pub mod labels;
 pub mod mesh;
+pub mod nets;
 pub mod palette;
 pub mod pick;
 pub mod region;
