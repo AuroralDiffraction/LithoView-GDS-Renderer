@@ -237,17 +237,17 @@ impl Scene {
         // Number the nets.
         let mut id = vec![u32::MAX; shapes.len()];
         let mut nets: Vec<Net> = vec![];
-        for i in 0..shapes.len() {
+        for (i, shape) in shapes.iter_mut().enumerate() {
             let r = up.find(i as u32) as usize;
             if id[r] == u32::MAX {
                 id[r] = nets.len() as u32;
                 nets.push(Net { name: None, aliases: vec![], shapes: vec![], pins: vec![], bbox: Rect::EMPTY });
             }
             let k = id[r];
-            shapes[i].net = k;
+            shape.net = k;
             let net = &mut nets[k as usize];
             net.shapes.push(i as u32);
-            net.bbox = net.bbox.union(&shapes[i].bbox);
+            net.bbox = net.bbox.union(&shape.bbox);
         }
         let mut list = Netlist { grid: Grid::new(&shapes), shapes, nets };
 

@@ -10,6 +10,7 @@ use eframe::egui_wgpu;
 use glam::DVec3;
 use gpu::{Frame3, Gpu, Pane};
 use litho_core::blocks::Block;
+use litho_core::nets::Netlist;
 use litho_core::cpu2d::{self, Opts2d};
 use litho_core::cpu3d::{self, Opts3d};
 use litho_core::export::{write_model, Instancing, ModelOpts};
@@ -233,7 +234,15 @@ struct Doc {
     /// Blocks under the pointer in the top view, outermost first.
     hover: Vec<Block>,
     /// The same for the 3D view, and the pointer and camera they were found for.
-    hover3: (String, Vec<Block>),
+    hover3: (String, Vec<Block>, Option<usize>),
+    /// Nets of the viewed cell, the job finding them, and what they were found for.
+    nets: Option<std::sync::Arc<Netlist>>,
+    nets_job: Option<Receiver<Netlist>>,
+    nets_key: String,
+    /// Conductor shape under the pointer in the top view.
+    wire: Option<usize>,
+    /// Selected net and the triangles of its shapes: solid and points in dbu, lowest first.
+    net: Option<(u32, Vec<(u16, u32, Vec<[f64; 2]>)>)>,
     /// Cells opened from a block, to go back up: the parent of the viewed cell is last.
     trail: Vec<String>,
     /// Realistic die shot in the 3D pane.
@@ -351,6 +360,106 @@ impl Doc {
         self.pins.1.iter().filter(|p| p.layer.is_none_or(|l| sc.tech.layers[l].visible)).cloned().collect()
     }
 
+    /// Finds the nets in the background when the cell or the layer assignment changes.
+    fn poll_nets(&mut self, ctx: &egui::Context) {
+        let sc = &self.s.scene;
+        let key = format!("{} {}", sc.top, sc.tech.layers.iter().map(|l| l.gds.join(",")).collect::<Vec<_>>().join(";"));
+        if key != self.nets_key {
+            self.nets_key = key;
+            (self.nets, self.net, self.wire) = (None, None, None);
+            let (tx, rx) = channel();
+            let sc = sc.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(sc.nets());
+            });
+            self.nets_job = Some(rx);
+        }
+        if let Some(rx) = &self.nets_job {
+            match rx.try_recv() {
+                Ok(n) => {
+                    self.nets = Some(std::sync::Arc::new(n));
+                    self.nets_job = None;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+                Err(_) => self.nets_job = None,
+            }
+        }
+    }
+
+    /// Selects the net of `shape`, or clears the selection; selecting the selected net
+    /// again clears it too.
+    fn select_net(&mut self, shape: Option<usize>) {
+        let (Some(list), Some(i)) = (self.nets.clone(), shape) else {
+            self.net = None;
+            return;
+        };
+        let n = list.shapes[i].net;
+        if self.net.as_ref().is_some_and(|x| x.0 == n) {
+            self.net = None;
+            return;
+        }
+        let sc = &self.s.scene;
+        let mut tri = litho_core::mesh::Triangulator::default();
+        let mut out = vec![];
+        for &k in &list.nets[n as usize].shapes {
+            let sh = &list.shapes[k as usize];
+            let mut ring: Vec<litho_core::geom::Pt> = sh.pts.iter().map(|p| [p[0].round() as i32, p[1].round() as i32]).collect();
+            if litho_core::geom::signed_area2(&ring) < 0.0 {
+                ring.reverse();
+            }
+            let (pts, idx) = tri.run(&ring);
+            out.push((sh.solid, k, idx.iter().map(|&j| [pts[j as usize][0] as f64, pts[j as usize][1] as f64]).collect()));
+        }
+        out.sort_by(|a, b| sc.solids[a.0 as usize].z1.total_cmp(&sc.solids[b.0 as usize].z1));
+        self.net = Some((n, out));
+    }
+
+    /// What the selected net is: name, size, layers and the pins it reaches.
+    fn net_info(&self) -> Option<String> {
+        let (n, _) = self.net.as_ref()?;
+        let list = self.nets.as_ref()?;
+        let (n, sc) = (*n as usize, &self.s.scene);
+        let net = &list.nets[n];
+        let mut t = format!("Net {}", net.label(n));
+        if !net.aliases.is_empty() {
+            t += &format!(" (also {})", net.aliases.join(", "));
+        }
+        let layers: Vec<&str> = list.layers(sc, n).iter().map(|&l| sc.tech.layers[l].id.as_str()).collect();
+        t += &format!("\n{} shapes on {}", net.shapes.len(), layers.join(" "));
+        if !net.pins.is_empty() {
+            // Pin names per cell, the library prefix dropped: "pfet_01v8_2T9JEF  B S (x4)".
+            let mut cells: std::collections::BTreeMap<&str, (std::collections::BTreeSet<&str>, usize)> = Default::default();
+            for p in &net.pins {
+                let short = p.cell.rsplit("__").next().unwrap_or(&p.cell);
+                let e = cells.entry(short).or_default();
+                e.0.insert(&p.pin);
+                e.1 += 1;
+            }
+            t += &format!("\nReaches {} pins in {} kinds of cell", net.pins.len(), cells.len());
+            for (c, (pins, n)) in cells.iter().take(5) {
+                let pins: Vec<&str> = pins.iter().copied().collect();
+                t += &format!("\n  {c}  {}{}", pins.join(" "), if *n > pins.len() { format!("  ({n} in all)") } else { String::new() });
+            }
+            if cells.len() > 5 {
+                t += &format!("\n  and {} more", cells.len() - 5);
+            }
+        }
+        Some(t + "\nClick elsewhere or Esc to clear")
+    }
+
+    /// Hover lines for the conductor `shape`: layer, net and the cell it is drawn in.
+    fn wire_lines(&self, shape: Option<usize>) -> Vec<String> {
+        let Some(list) = &self.nets else {
+            return if self.nets_job.is_some() { vec!["Finding nets…".into()] } else { vec![] };
+        };
+        let Some(i) = shape else { return vec![] };
+        let (sc, s) = (&self.s.scene, &list.shapes[i]);
+        let layer = &sc.tech.layers[sc.solids[s.solid as usize].layer];
+        let n = s.net as usize;
+        vec![format!("{} · net {}", layer.name, list.nets[n].label(n)), format!("drawn in {}", sc.lib.cells[s.cell as usize].name)]
+    }
+
     fn new(s: Session) -> Doc {
         let e = s.scene.extent();
         let y = e.center().1;
@@ -365,7 +474,12 @@ impl Doc {
             labels: true,
             pins: (String::new(), vec![]),
             hover: vec![],
-            hover3: (String::new(), vec![]),
+            hover3: (String::new(), vec![], None),
+            nets: None,
+            nets_job: None,
+            nets_key: String::new(),
+            wire: None,
+            net: None,
             trail: vec![],
             realistic: false,
             real: None,
@@ -849,7 +963,7 @@ impl App {
         if d.s.set_cell(name).is_ok() {
             d.flat = d.s.flat_polys();
             d.hover.clear();
-            d.hover3 = (String::new(), vec![]);
+            d.hover3 = (String::new(), vec![], None);
             d.picked.clear();
             d.reset_view();
             self.refresh();
@@ -1318,18 +1432,25 @@ impl App {
         if resp.drag_stopped() {
             d.grab = None;
         }
-        d.hover = match (resp.hover_pos(), d.grab) {
+        d.poll_nets(ui.ctx());
+        (d.hover, d.wire) = match (resp.hover_pos(), d.grab) {
             (Some(p), None) if !resp.dragged() => {
                 let w = to_world(p, center, scale);
-                d.s.scene.blocks_at(w.0, w.1)
+                let wire = d.nets.as_ref().and_then(|l| l.shape_at(&d.s.scene, w.0, w.1, None, d.s.scene.visible_mask(true)));
+                (d.s.scene.blocks_at(w.0, w.1), wire)
             }
-            _ => vec![],
+            _ => (vec![], None),
         };
         let mut open = None;
         if resp.double_clicked() {
             d.picked.clear();
             open = d.hover.first().map(|b| b.name.clone());
+        } else if resp.clicked() && d.wire.is_some() {
+            d.picked.clear();
+            let w = d.wire;
+            d.select_net(w);
         } else if resp.clicked() {
+            d.select_net(None);
             if let Some(p) = resp.interact_pointer_pos() {
                 let w = to_world(p, center, scale);
                 let q = d.s.query(Rect::new(w.0, w.1, w.0, w.1), d.s.scene.visible_mask(true), 100);
@@ -1364,18 +1485,27 @@ impl App {
             paint.circle(p, 5.0, Color32::from_rgb(30, 34, 41), Stroke::new(1.5, Color32::WHITE));
             paint.text(p + Vec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, t, FontId::proportional(13.0), Color32::WHITE);
         }
+        let world = Rect::new(center.0 - hw, center.1 - hh, center.0 + hw, center.1 + hh);
+        draw_net(&paint, rect, d, Some(world), |w, _| Some(to_screen(w)));
         if d.labels {
             let pins = d.pins();
             let sc = &d.s.scene;
             draw_pins(&paint, rect, &pins, |p| Some(to_screen((p.at.0, p.at.1))), |l| sc.tech.rgb(l));
         }
-        if let (Some(b), Some(p)) = (d.hover.first(), resp.hover_pos()) {
-            let r = egui::Rect::from_two_pos(to_screen((b.rect.x0, b.rect.y0)), to_screen((b.rect.x1, b.rect.y1)));
-            paint.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(110, 200, 255, 50));
-            paint.rect_stroke(r, 0.0, Stroke::new(3.5, Color32::from_black_alpha(150)), egui::StrokeKind::Middle);
-            paint.rect_stroke(r, 0.0, Stroke::new(2.0, BLOCK), egui::StrokeKind::Middle);
+        if let Some(p) = resp.hover_pos() {
+            if let Some(b) = d.hover.first().filter(|_| d.net.is_none()) {
+                let r = egui::Rect::from_two_pos(to_screen((b.rect.x0, b.rect.y0)), to_screen((b.rect.x1, b.rect.y1)));
+                paint.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(110, 200, 255, 50));
+                paint.rect_stroke(r, 0.0, Stroke::new(3.5, Color32::from_black_alpha(150)), egui::StrokeKind::Middle);
+                paint.rect_stroke(r, 0.0, Stroke::new(2.0, BLOCK), egui::StrokeKind::Middle);
+            }
+            if let (Some(i), Some(list)) = (d.wire, &d.nets) {
+                let ring: Vec<Pos2> = list.shapes[i].pts.iter().map(|q| to_screen((q[0], q[1]))).collect();
+                paint.add(egui::Shape::closed_line(ring.clone(), Stroke::new(3.0, Color32::from_black_alpha(160))));
+                paint.add(egui::Shape::closed_line(ring, Stroke::new(1.5, Color32::WHITE)));
+            }
             if d.picked.is_empty() {
-                block_tag(&paint, rect, p, &d.hover, dbu);
+                block_tag(&paint, rect, p, &d.wire_lines(d.wire), &d.hover, dbu);
             }
         }
         scale_bar(&paint, rect, 14.0, scale / dbu);
@@ -1385,12 +1515,14 @@ impl App {
         }
         if !d.picked.is_empty() {
             tag(&paint, rect.left_top() + Vec2::new(8.0, 28.0), Align2::LEFT_TOP, &format!("{}\nEsc to close", d.picked.join("\n")));
+        } else if let Some(t) = d.net_info() {
+            tag(&paint, rect.left_top() + Vec2::new(8.0, 28.0), Align2::LEFT_TOP, &t);
         } else if resp.hovered() && d.grab.is_none() {
             tag(
                 &paint,
                 rect.left_bottom() + Vec2::new(8.0, -8.0),
                 Align2::LEFT_BOTTOM,
-                "Drag: pan or move the cut · Shift-drag: new cut · click: list shapes · double-click: open block",
+                "Drag: pan or move the cut · Shift-drag: new cut · click: net or shapes · double-click: open block",
             );
         }
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "Top");
@@ -1660,6 +1792,12 @@ impl App {
         paint.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "3D");
         layer_planes(d, &paint, rect, mask);
+        d.poll_nets(ui.ctx());
+        {
+            let (cam, sc) = (d.cam, &d.s.scene);
+            let project = projector(&cam, rect);
+            draw_net(&paint, rect, d, None, |w, solid| project(DVec3::new(w.0 * dbu, w.1 * dbu, sc.solids[solid as usize].z1 * cam.z_scale)));
+        }
         if d.labels {
             let cam = d.cam;
             let (r3, u3, f3) = cam.basis();
@@ -1695,18 +1833,25 @@ impl App {
                     };
                     let hit = m.pick(&d.cam, ((p.x - rect.center().x) as f64, (p.y - rect.center().y) as f64));
                     let blocks = hit.map_or(vec![], |w| d.s.scene.blocks_at(w.x / dbu, w.y / dbu));
-                    d.hover3 = (key, blocks);
+                    let wire = hit.and_then(|w| d.nets.as_ref()?.shape_at(&d.s.scene, w.x / dbu, w.y / dbu, Some(w.z / d.cam.z_scale), mask));
+                    d.hover3 = (key, blocks, wire);
                 }
-                if let Some(b) = d.hover3.1.first() {
+                if let Some(b) = d.hover3.1.first().filter(|_| d.net.is_none()) {
                     let z = d.s.scene.z_range(mask);
                     block_box(&paint, rect, &d.cam, &b.rect.scale(dbu), (0.0f64.max(z.0), z.1));
-                    block_tag(&paint, rect, p, &d.hover3.1, dbu);
-                    if resp.double_clicked() {
-                        open = Some(b.name.clone());
-                    }
+                }
+                block_tag(&paint, rect, p, &d.wire_lines(d.hover3.2), &d.hover3.1, dbu);
+                if resp.double_clicked() {
+                    open = d.hover3.1.first().map(|b| b.name.clone());
+                } else if resp.clicked() {
+                    let w = d.hover3.2;
+                    d.select_net(w);
                 }
             }
-            None => d.hover3.1.clear(),
+            None => (d.hover3.1, d.hover3.2) = (vec![], None),
+        }
+        if let Some(t) = d.net_info() {
+            tag(&paint, rect.left_top() + Vec2::new(8.0, 34.0), Align2::LEFT_TOP, &t);
         }
         // The orbit centre is always the surface in the middle of the view.
         if resp.dragged() {
@@ -2119,6 +2264,7 @@ impl App {
         if let Some(d) = &mut self.doc {
             if hit(Key::Escape) {
                 d.picked.clear();
+                d.net = None;
             }
             if hit(Key::F) {
                 d.reset_view();
@@ -2165,9 +2311,18 @@ impl App {
 }
 
 /// Name of the block under the pointer, its size and the blocks inside it there.
-fn block_tag(paint: &egui::Painter, rect: egui::Rect, p: Pos2, hover: &[Block], dbu: f64) {
-    let Some(b) = hover.first() else { return };
-    let mut t = b.name.clone();
+fn block_tag(paint: &egui::Painter, rect: egui::Rect, p: Pos2, extra: &[String], hover: &[Block], dbu: f64) {
+    let mut t = extra.join("\n");
+    let Some(b) = hover.first() else {
+        if !t.is_empty() {
+            tag(paint, p + Vec2::new(16.0, 18.0), Align2::LEFT_TOP, &t);
+        }
+        return;
+    };
+    if !t.is_empty() {
+        t += "\n";
+    }
+    t += &b.name;
     if let Some((i, j)) = b.index {
         t += &format!("  [{i}, {j}]");
     }
@@ -2187,6 +2342,47 @@ fn block_tag(paint: &egui::Painter, rect: egui::Rect, p: Pos2, hover: &[Block], 
     };
     let at = Pos2::new(if align.x() == egui::Align::Max { p.x - 12.0 } else { at.x }, if align.y() == egui::Align::Max { p.y - 12.0 } else { at.y });
     tag(paint, at, align, &t);
+}
+
+/// Screen position of a point in camera space (um, z exaggerated), if it is in front.
+fn projector(cam: &Camera, rect: egui::Rect) -> impl Fn(DVec3) -> Option<Pos2> {
+    let (ri, up, f) = cam.basis();
+    let eye = cam.eye();
+    let focal = rect.height() as f64 * 0.5 / (cam.fov_y.to_radians() * 0.5).tan();
+    let near = cam.distance * 1e-3;
+    move |p: DVec3| {
+        let v = p - eye;
+        let d = v.dot(f);
+        (d > near).then(|| rect.center() + Vec2::new((v.dot(ri) / d * focal) as f32, (-v.dot(up) / d * focal) as f32))
+    }
+}
+
+/// The selected net over a dimmed view: its shapes in their layers' colours. `to_screen`
+/// maps a point (dbu) on a solid to the screen; `view` (dbu) skips shapes outside it.
+fn draw_net(paint: &egui::Painter, rect: egui::Rect, d: &Doc, view: Option<Rect>, to_screen: impl Fn((f64, f64), u16) -> Option<Pos2>) {
+    let (Some((_, tris)), Some(list)) = (&d.net, &d.nets) else { return };
+    let sc = &d.s.scene;
+    let shown = sc.visible_mask(false) | sc.visible_mask(true);
+    paint.rect_filled(rect, 0.0, Color32::from_black_alpha(165));
+    let mut mesh = egui::Mesh::default();
+    for (solid, k, t) in tris {
+        if shown >> solid & 1 == 0 || view.is_some_and(|v| !v.touches(&list.shapes[*k as usize].bbox)) {
+            continue;
+        }
+        let [r, g, b] = sc.rgb3(sc.solids[*solid as usize].layer);
+        let c = Color32::from_rgb(r / 2 + 128, g / 2 + 128, b / 2 + 128);
+        for v in t.chunks_exact(3) {
+            let (Some(a), Some(b), Some(e)) = (to_screen((v[0][0], v[0][1]), *solid), to_screen((v[1][0], v[1][1]), *solid), to_screen((v[2][0], v[2][1]), *solid)) else {
+                continue;
+            };
+            let i = mesh.vertices.len() as u32;
+            for q in [a, b, e] {
+                mesh.colored_vertex(q, c);
+            }
+            mesh.add_triangle(i, i + 1, i + 2);
+        }
+    }
+    paint.add(mesh);
 }
 
 /// Wire box around `r` (um) from `z.0` to `z.1` (um, unscaled) in the 3D view.
