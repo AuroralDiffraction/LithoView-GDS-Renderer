@@ -98,6 +98,12 @@ fn main() -> eframe::Result {
     )
 }
 
+/// Layouts built into the app for trying it out: title, what it is, file name, contents.
+const EXAMPLES: [(&str, &str, &str, &[u8]); 2] = [
+    ("UART controller", "Digital, SKY130: standard cells placed and routed", "uart_top.gds", include_bytes!("../../../assets/examples/uart_top.gds")),
+    ("Telescopic-cascode OTA", "Analog, SKY130: a fully differential amplifier", "tele_ota.gds", include_bytes!("../../../assets/examples/tele_ota.gds")),
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum Layout {
     All,
@@ -367,6 +373,12 @@ impl Doc {
 }
 
 impl App {
+    /// Opens one of the built-in [`EXAMPLES`].
+    fn load_example(&mut self, i: usize, ctx: &egui::Context) {
+        let (title, _, name, data) = EXAMPLES[i];
+        self.status = format!("Opening the example {title} ...");
+        self.run(ctx, move || Done::Opened(Box::new(litho_core::gds::Library::parse(data).and_then(|lib| Session::from_library(name.into(), lib, &OpenOpts::default())))));
+    }
     fn load(&mut self, path: PathBuf, o: OpenOpts, ctx: &egui::Context) {
         self.status = format!("Opening {} ...", path.display());
         self.run(ctx, move || Done::Opened(Box::new(Session::open(path, &o))));
@@ -590,6 +602,14 @@ impl App {
                     self.load(p, OpenOpts::default(), &ctx);
                 }
             }
+            ui.menu_button("Examples", |ui| {
+                for (i, (title, what, ..)) in EXAMPLES.iter().enumerate() {
+                    if ui.button(*title).on_hover_text(*what).clicked() {
+                        ui.close();
+                        self.load_example(i, &ctx);
+                    }
+                }
+            });
             ui.add_enabled_ui(has, |ui| {
                 ui.menu_button("Export", |ui| {
                     for (t, e) in [("Interactive HTML…", "html"), ("GLB model (Blender)…", "glb"), ("OBJ model…", "obj"), ("STL model…", "stl")] {
@@ -1783,7 +1803,8 @@ impl Play {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.doc.is_some() {
+        // Scripts wait while a file is loading, and also run on the start screen.
+        if self.doc.is_some() || self.job.is_none() {
             if let Some(p) = &mut self.play {
                 p.next(input);
                 ctx.request_repaint();
@@ -1842,7 +1863,24 @@ impl eframe::App for App {
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             if self.doc.is_none() {
-                ui.centered_and_justified(|ui| ui.label(egui::RichText::new(&self.status).size(17.0)));
+                let ctx = ui.ctx().clone();
+                let busy = self.job.is_some();
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.5 - if busy { 12.0 } else { 90.0 }).max(0.0));
+                    ui.label(egui::RichText::new(&self.status).size(17.0));
+                    if !busy {
+                        ui.add_space(22.0);
+                        ui.label(egui::RichText::new("or try out an example:").size(14.0).weak());
+                        ui.add_space(8.0);
+                        for (i, (title, what, ..)) in EXAMPLES.iter().enumerate() {
+                            let b = egui::Button::new(egui::RichText::new(format!("{title}\n{what}")).size(14.0)).min_size(Vec2::new(340.0, 46.0));
+                            if ui.add(b).clicked() {
+                                self.load_example(i, &ctx);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                });
                 return;
             }
             match self.layout {
@@ -1912,7 +1950,8 @@ impl App {
         };
         ctx.request_repaint();
         let idle = self.play.as_ref().is_none_or(|p| p.steps.is_empty());
-        if (idle && self.doc.is_some() && !self.p2.pending && !self.p3.pending) || self.error.is_some() {
+        let ready = self.doc.is_some() || self.job.is_none();
+        if (idle && ready && !self.p2.pending && !self.p3.pending) || self.error.is_some() {
             self.frames += 1;
             if self.frames == 20 {
                 let c = ctx.clone();

@@ -24,6 +24,7 @@ target\release\lithoview-gui.exe layout.gds
 
 | Action | How |
 |---|---|
+| Try it out | *Examples* (or the buttons on the start screen) opens a built-in layout: a UART controller (digital) or a telescopic-cascode OTA (analog), both SKY130 |
 | Move in 3D | Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom to the cursor, double-click to centre, WASD + Q/E to travel |
 | Move in the top view | Drag, wheel |
 | Jump elsewhere | Click or drag in the overview map, bottom left. White is the top view, blue the 3D view, yellow the section line, which can be dragged there too |
