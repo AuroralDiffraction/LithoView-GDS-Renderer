@@ -346,7 +346,20 @@ impl Session {
         }
         let mut q = Q { sc: &self.scene, r: region, mask, limit, total: 0, out: vec![] };
         walk(&self.scene, &Everything(Some(region)), mask, 0.0, &mut q);
-        json!({"total": q.total, "returned": q.out.len(), "polygons": q.out})
+        // Placed blocks under the middle of the region, outermost first.
+        let (cx, cy) = region.center();
+        let k = self.scene.dbu();
+        let blocks: Vec<Value> = self
+            .scene
+            .blocks_at(cx, cy)
+            .iter()
+            .map(|b| {
+                let r = b.rect.scale(k);
+                let u = |v: f64| (v * 1e6).round() / 1e6;
+                json!({"cell": b.name, "index": b.index.map(|(c, r)| [c, r]), "bbox_um": [u(r.x0), u(r.y0), u(r.x1), u(r.y1)]})
+            })
+            .collect();
+        json!({"total": q.total, "returned": q.out.len(), "polygons": q.out, "blocks": blocks})
     }
 }
 

@@ -9,6 +9,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use glam::DVec3;
 use gpu::{Frame3, Gpu, Pane};
+use litho_core::blocks::Block;
 use litho_core::cpu2d::{self, Opts2d};
 use litho_core::cpu3d::{self, Opts3d};
 use litho_core::export::{write_model, Instancing, ModelOpts};
@@ -26,6 +27,8 @@ use std::sync::mpsc::{channel, Receiver};
 
 const BG: [u8; 3] = [20, 23, 28];
 const CUT: Color32 = Color32::from_rgb(255, 214, 64);
+/// Outline of the block under the pointer.
+const BLOCK: Color32 = Color32::from_rgb(110, 200, 255);
 const VIEW3: Color32 = Color32::from_rgb(96, 170, 255);
 
 fn main() -> eframe::Result {
@@ -223,6 +226,12 @@ impl Real {
 }
 
 struct Doc {
+    /// Blocks under the pointer in the top view, outermost first.
+    hover: Vec<Block>,
+    /// The same for the 3D view, and the pointer and camera they were found for.
+    hover3: (String, Vec<Block>),
+    /// Cells opened from a block, to go back up: the parent of the viewed cell is last.
+    trail: Vec<String>,
     /// Realistic die shot in the 3D pane.
     realistic: bool,
     real: Option<Real>,
@@ -338,6 +347,9 @@ impl Doc {
         };
         let cam = cpu3d::default_camera(&s.scene, s.scene.visible_mask(false), None, 30.0, 35.0, 1.0, 1.4);
         Doc {
+            hover: vec![],
+            hover3: (String::new(), vec![]),
+            trail: vec![],
             realistic: false,
             real: None,
             real_job: None,
@@ -807,11 +819,38 @@ impl App {
             });
         if let Some(n) = pick {
             egui::Popup::close_all(ui.ctx());
-            if d.s.set_cell(&n).is_ok() {
-                d.flat = d.s.flat_polys();
-                d.reset_view();
-                self.refresh();
-            }
+            d.trail.clear();
+            self.open_cell(&n);
+        }
+    }
+
+    /// Makes `name` the viewed cell.
+    fn open_cell(&mut self, name: &str) {
+        let Some(d) = &mut self.doc else { return };
+        if d.s.set_cell(name).is_ok() {
+            d.flat = d.s.flat_polys();
+            d.hover.clear();
+            d.hover3 = (String::new(), vec![]);
+            d.picked.clear();
+            d.reset_view();
+            self.refresh();
+        }
+    }
+
+    /// Opens the block under the pointer, remembering where it came from.
+    fn open_block(&mut self, name: String) {
+        let Some(d) = &mut self.doc else { return };
+        let here = d.s.lib.cells[d.s.top].name.clone();
+        if here != name {
+            d.trail.push(here);
+            self.open_cell(&name);
+        }
+    }
+
+    /// Back to the cell the viewed one was opened from.
+    fn go_up(&mut self) {
+        if let Some(n) = self.doc.as_mut().and_then(|d| d.trail.pop()) {
+            self.open_cell(&n);
         }
     }
 
@@ -1259,7 +1298,18 @@ impl App {
         if resp.drag_stopped() {
             d.grab = None;
         }
-        if resp.clicked() {
+        d.hover = match (resp.hover_pos(), d.grab) {
+            (Some(p), None) if !resp.dragged() => {
+                let w = to_world(p, center, scale);
+                d.s.scene.blocks_at(w.0, w.1)
+            }
+            _ => vec![],
+        };
+        let mut open = None;
+        if resp.double_clicked() {
+            d.picked.clear();
+            open = d.hover.first().map(|b| b.name.clone());
+        } else if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let w = to_world(p, center, scale);
                 let q = d.s.query(Rect::new(w.0, w.1, w.0, w.1), d.s.scene.visible_mask(true), 100);
@@ -1294,6 +1344,15 @@ impl App {
             paint.circle(p, 5.0, Color32::from_rgb(30, 34, 41), Stroke::new(1.5, Color32::WHITE));
             paint.text(p + Vec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, t, FontId::proportional(13.0), Color32::WHITE);
         }
+        if let (Some(b), Some(p)) = (d.hover.first(), resp.hover_pos()) {
+            let r = egui::Rect::from_two_pos(to_screen((b.rect.x0, b.rect.y0)), to_screen((b.rect.x1, b.rect.y1)));
+            paint.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(110, 200, 255, 50));
+            paint.rect_stroke(r, 0.0, Stroke::new(3.5, Color32::from_black_alpha(150)), egui::StrokeKind::Middle);
+            paint.rect_stroke(r, 0.0, Stroke::new(2.0, BLOCK), egui::StrokeKind::Middle);
+            if d.picked.is_empty() {
+                block_tag(&paint, rect, p, &d.hover, dbu);
+            }
+        }
         scale_bar(&paint, rect, 14.0, scale / dbu);
         if let Some(p) = resp.hover_pos() {
             let w = to_world(p, center, scale);
@@ -1306,10 +1365,25 @@ impl App {
                 &paint,
                 rect.left_bottom() + Vec2::new(8.0, -8.0),
                 Align2::LEFT_BOTTOM,
-                "Drag to pan · drag the yellow line or its ends to move the cut · Shift-drag for a new cut · click to list shapes",
+                "Drag: pan or move the cut · Shift-drag: new cut · click: list shapes · double-click: open block",
             );
         }
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "Top");
+        if let Some(up) = d.trail.last() {
+            let r = egui::Rect::from_min_size(rect.left_top() + Vec2::new(44.0, 3.0), Vec2::new(400.0, 22.0));
+            let up = format!("Up to {up}");
+            let mut go = false;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                go = ui.small_button(up).on_hover_text("Back to the cell this block was opened from (Backspace)").clicked();
+            });
+            if go {
+                self.go_up();
+                return;
+            }
+        }
+        if let Some(n) = open {
+            self.open_block(n);
+        }
     }
 
     fn section_view(&mut self, ui: &mut egui::Ui) {
@@ -1561,6 +1635,34 @@ impl App {
         paint.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "3D");
         layer_planes(d, &paint, rect, mask);
+        // Block under the pointer, found again only when the pointer or the camera moves.
+        let mut open = None;
+        match resp.hover_pos().filter(|_| !resp.dragged()) {
+            Some(p) => {
+                let key = format!("{p:?} {:?} {} {} {}", d.cam.target, d.cam.azimuth, d.cam.elevation, d.cam.distance);
+                if d.hover3.0 != key {
+                    let m = Mover {
+                        sc: &d.s.scene,
+                        mask,
+                        size: (rect.width() as f64, rect.height() as f64),
+                        cut: d.plane.map(|p| (p, &d.section3)),
+                        look: d.look,
+                    };
+                    let hit = m.pick(&d.cam, ((p.x - rect.center().x) as f64, (p.y - rect.center().y) as f64));
+                    let blocks = hit.map_or(vec![], |w| d.s.scene.blocks_at(w.x / dbu, w.y / dbu));
+                    d.hover3 = (key, blocks);
+                }
+                if let Some(b) = d.hover3.1.first() {
+                    let z = d.s.scene.z_range(mask);
+                    block_box(&paint, rect, &d.cam, &b.rect.scale(dbu), (0.0f64.max(z.0), z.1));
+                    block_tag(&paint, rect, p, &d.hover3.1, dbu);
+                    if resp.double_clicked() {
+                        open = Some(b.name.clone());
+                    }
+                }
+            }
+            None => d.hover3.1.clear(),
+        }
         // The orbit centre is always the surface in the middle of the view.
         if resp.dragged() {
             let c = rect.center();
@@ -1573,8 +1675,12 @@ impl App {
                 &paint,
                 rect.left_bottom() + Vec2::new(8.0, -8.0),
                 Align2::LEFT_BOTTOM,
-                "Drag to orbit, right-drag or Shift-drag to pan, wheel to zoom, double-click to centre",
+                "Drag to orbit · right- or Shift-drag to pan · wheel to zoom · double-click to centre · Ctrl+double-click opens a block",
             );
+        }
+        if let Some(n) = open.filter(|_| ui.input(|i| i.modifiers.command)) {
+            self.open_block(n);
+            return;
         }
         // Exploded view, top left next to the pane title.
         let r = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(300.0, 24.0));
@@ -1979,6 +2085,9 @@ impl App {
                 d.cut3d = !d.cut3d;
             }
         }
+        if hit(Key::Backspace) {
+            self.go_up();
+        }
     }
     fn screenshot(&mut self, ctx: &egui::Context) {
         let Some(path) = self.shot.clone() else {
@@ -2002,6 +2111,56 @@ impl App {
                     c.send_viewport_cmd(egui::ViewportCommand::Close);
                 });
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(save));
+            }
+        }
+    }
+}
+
+/// Name of the block under the pointer, its size and the blocks inside it there.
+fn block_tag(paint: &egui::Painter, rect: egui::Rect, p: Pos2, hover: &[Block], dbu: f64) {
+    let Some(b) = hover.first() else { return };
+    let mut t = b.name.clone();
+    if let Some((i, j)) = b.index {
+        t += &format!("  [{i}, {j}]");
+    }
+    t += &format!("\n{:.2} × {:.2} µm", b.rect.w() * dbu, b.rect.h() * dbu);
+    for (k, x) in hover.iter().enumerate().skip(1).take(3) {
+        t += &format!("\n{}in {}", "  ".repeat(k), x.name);
+    }
+    if hover.len() > 4 {
+        t += "\n  …";
+    }
+    let at = p + Vec2::new(16.0, 18.0);
+    let align = match (at.x > rect.right() - 260.0, at.y > rect.bottom() - 90.0) {
+        (false, false) => Align2::LEFT_TOP,
+        (true, false) => Align2::RIGHT_TOP,
+        (false, true) => Align2::LEFT_BOTTOM,
+        (true, true) => Align2::RIGHT_BOTTOM,
+    };
+    let at = Pos2::new(if align.x() == egui::Align::Max { p.x - 12.0 } else { at.x }, if align.y() == egui::Align::Max { p.y - 12.0 } else { at.y });
+    tag(paint, at, align, &t);
+}
+
+/// Wire box around `r` (um) from `z.0` to `z.1` (um, unscaled) in the 3D view.
+fn block_box(paint: &egui::Painter, rect: egui::Rect, cam: &Camera, r: &Rect, z: (f64, f64)) {
+    let (ri, up, f) = cam.basis();
+    let eye = cam.eye();
+    let focal = rect.height() as f64 * 0.5 / (cam.fov_y.to_radians() * 0.5).tan();
+    let near = cam.distance * 1e-3;
+    let to_screen = |p: DVec3| {
+        let v = p - eye;
+        let d = v.dot(f);
+        (d > near).then(|| rect.center() + Vec2::new((v.dot(ri) / d * focal) as f32, (-v.dot(up) / d * focal) as f32))
+    };
+    let corner = |k: usize, z: f64| {
+        let (x, y) = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)][k];
+        to_screen(DVec3::new(x, y, z * cam.z_scale))
+    };
+    let line = Stroke::new(1.5, BLOCK);
+    for k in 0..4 {
+        for (a, b) in [(corner(k, z.0), corner((k + 1) % 4, z.0)), (corner(k, z.1), corner((k + 1) % 4, z.1)), (corner(k, z.0), corner(k, z.1))] {
+            if let (Some(a), Some(b)) = (a, b) {
+                paint.line_segment([a, b], line);
             }
         }
     }
