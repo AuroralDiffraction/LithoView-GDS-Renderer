@@ -258,13 +258,16 @@ async function start() {
     const [s, t, u] = views[v];
     // The nearest way round.
     target = [s, t, pTurn + ((((u - pTurn) % 360) + 540) % 360 - 180)];
-    vel = 0; spinning(false);
+    vel = 0; extra = 0; spinning(false);
   };
 
-  // Opening spin: start a little way back, turning, and glide to a stop at the view.
-  const S = meta.spinning;
-  let spin = false, vel = S.opening; // turning speed, degrees per second
-  pTurn -= (S.opening - S.stop) / S.damping;
+  // Idle spin: slow with the front towards the viewer, fast round the back (as
+  // idle_speed in shot.rs). A drag or flick takes over; after it the speed eases back.
+  const S = meta.spinning, front = views.hero[2];
+  const idle = turn => { const a = 0.5 - 0.5 * Math.cos((turn - front) * Math.PI / 180); return S.slow + (S.fast - S.slow) * a * a; };
+  // vel is the drag speed; after a flick, extra is the speed above the idle curve, which
+  // fades away.
+  let spin = true, vel = 0, extra = 0; // degrees per second
   const spinning = on => { spin = on; $('spin').setAttribute('aria-pressed', on); };
   $('hero').onclick = () => go('hero');
   $('front').onclick = () => go('front');
@@ -285,7 +288,7 @@ async function start() {
   // spinning, slowing down over a few turns. Dragging up and down tilts it a little.
   const el = renderer.domElement;
   let last = null, lastT = 0;
-  el.addEventListener('pointerdown', e => { last = [e.clientX, e.clientY]; lastT = performance.now(); el.setPointerCapture(e.pointerId); el.classList.add('drag'); target = null; vel = 0; spinning(false); });
+  el.addEventListener('pointerdown', e => { last = [e.clientX, e.clientY]; lastT = performance.now(); el.setPointerCapture(e.pointerId); el.classList.add('drag'); target = null; vel = 0; });
   el.addEventListener('pointermove', e => {
     if (!last) return;
     const now = performance.now(), dt = Math.max(now - lastT, 1) / 1000;
@@ -300,6 +303,7 @@ async function start() {
     // Held still before letting go: no spin.
     if (performance.now() - lastT > 80) vel = 0;
     vel = Math.max(-1500, Math.min(1500, vel));
+    extra = vel - (spin ? idle(pTurn) : 0);
     last = null; el.classList.remove('drag');
   };
   el.addEventListener('pointerup', up);
@@ -326,14 +330,16 @@ async function start() {
   const frame = () => {
     const now = performance.now(), dt = Math.min((now - then) / 1000, 0.05);
     then = now;
-    if (spin) pTurn += 36 * dt;
-    else if (target) {
+    if (target) {
       const k = 1 - Math.exp(-dt * 8);
       pSpin += (target[0] - pSpin) * k; pTilt += (target[1] - pTilt) * k; pTurn += (target[2] - pTurn) * k;
       if (Math.abs(target[0] - pSpin) + Math.abs(target[1] - pTilt) + Math.abs(target[2] - pTurn) < 0.01) { [pSpin, pTilt, pTurn] = target; target = null; }
-    } else if (!last && Math.abs(vel) > S.stop) {
-      pTurn += vel * dt;
-      vel *= Math.exp(-dt * S.damping); // light damping: a flick spins a few turns
+    } else if (!last) {
+      // The idle curve (or a stop with Turn off), plus what is left of a flick: light
+      // damping, so a flick spins a few turns first.
+      extra *= Math.exp(-dt * S.back);
+      if (Math.abs(extra) < 0.5) extra = 0;
+      pTurn += ((spin ? idle(pTurn) : 0) + extra) * dt;
     }
     die.quaternion.copy(pose(pSpin, pTilt, pTurn));
     camera.position.set(0, 0, radius / Math.sin(14 * Math.PI / 180) * 1.02 / zoom);

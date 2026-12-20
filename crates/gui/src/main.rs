@@ -171,8 +171,10 @@ struct Real {
     spin: f64,
     tilt: f64,
     turn: f64,
-    /// Turning speed, degrees per second, after a flick.
+    /// Turning speed while dragged, and after a flick the speed above the idle curve,
+    /// degrees per second.
     vel: f64,
+    extra: f64,
     zoom: f64,
     vivid: f64,
     turning: bool,
@@ -192,18 +194,27 @@ impl Real {
             lut: lut.into(),
             spin: o.spin,
             tilt: o.tilt,
-            // Opening spin, gliding to a stop at the default view.
-            turn: o.turn - litho_core::shot::opening_travel(),
-            vel: litho_core::shot::OPENING_SPIN,
+            turn: o.turn,
+            // Turning slowly from the start, at the idle speed curve.
+            vel: 0.0,
+            extra: 0.0,
             zoom: 1.0,
             vivid: o.vivid,
-            turning: false,
+            turning: true,
             maps: Some(maps),
             gpu: None,
         }
     }
     fn pose(&mut self, spin: f64, tilt: f64, turn: f64) {
-        (self.spin, self.tilt, self.turn, self.vel) = (spin, tilt, turn, 0.0);
+        (self.spin, self.tilt, self.turn, self.vel, self.extra) = (spin, tilt, turn, 0.0, 0.0);
+    }
+    /// Idle turning speed here: slow facing front, fast round the back; 0 with Turn off.
+    fn idle(&self) -> f64 {
+        if self.turning {
+            litho_core::shot::idle_speed(self.turn - litho_core::shot::ShotOpts::default().turn)
+        } else {
+            0.0
+        }
     }
     fn rot(&self) -> glam::DMat3 {
         let o = litho_core::shot::ShotOpts { spin: self.spin, tilt: self.tilt, turn: self.turn, ..Default::default() };
@@ -1417,9 +1428,9 @@ impl App {
             return;
         }
         if d.realistic {
-            // The GPU pane is not drawn, so it has nothing pending.
-            self.p3.pending = false;
+            // The GPU pane is not drawn; the die shot is pending while its maps are made.
             real_view(d, ui, rect, &resp, rs);
+            self.p3.pending = d.real.is_none();
             return;
         }
         let dbu = d.s.scene.dbu();
@@ -1624,11 +1635,11 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
     let r = d.real.as_mut().unwrap();
     let mut moving = false;
     let dt = ui.input(|i| i.stable_dt.clamp(1e-3, 0.05)) as f64;
-    // Sideways turns the die about the vertical, up and down tilts it a little; let go
-    // while moving and it keeps spinning, slowing over a few turns.
+    // Sideways turns the die about the vertical, up and down tilts it; let go while
+    // moving and it keeps spinning, then eases back to the idle speed: slow with the front
+    // towards the viewer, fast round the back.
     if resp.drag_started() {
         r.vel = 0.0;
-        r.turning = false;
     }
     if resp.dragged() {
         let v = resp.drag_delta();
@@ -1638,9 +1649,13 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
         }
         r.vel = r.vel * 0.6 + v.x as f64 * 0.45 / dt * 0.4;
         moving = true;
-    } else if r.vel.abs() > litho_core::shot::SPIN_STOP {
-        r.turn += r.vel * dt;
-        r.vel *= (-dt * litho_core::shot::SPIN_DAMPING).exp();
+    } else if r.turning || r.extra != 0.0 {
+        // The idle curve (or a stop with Turn off), plus what is left of a flick.
+        r.extra *= (-dt * litho_core::shot::SPIN_RETURN).exp();
+        if r.extra.abs() < 0.5 {
+            r.extra = 0.0;
+        }
+        r.turn += (r.idle() + r.extra) * dt;
         moving = true;
         ui.ctx().request_repaint();
     }
@@ -1649,7 +1664,7 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
         if resp.drag_delta().length() < 0.5 && r.vel.abs() < 30.0 {
             r.vel = 0.0;
         }
-        r.vel = r.vel.clamp(-1500.0, 1500.0);
+        r.extra = r.vel.clamp(-1500.0, 1500.0) - r.idle();
     }
     if resp.hovered() {
         let s = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1662,11 +1677,6 @@ fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Resp
         let o = ShotOpts::default();
         r.pose(o.spin, o.tilt, o.turn);
         r.zoom = 1.0;
-    }
-    if r.turning {
-        r.turn += dt * 36.0;
-        moving = true;
-        ui.ctx().request_repaint();
     }
     if moving {
         ui.ctx().request_repaint();

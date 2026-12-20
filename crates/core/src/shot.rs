@@ -507,16 +507,20 @@ pub const SHEEN: f64 = 0.7;
 /// Sharp and broad (matte) reflections of the glossy non-metal surface.
 pub const GLOSS: f64 = 0.6;
 pub const MATTE: f64 = 0.015;
-/// Opening spin of the interactive viewers: the die starts turning at this speed
-/// (degrees per second) and glides to a stop at the default pose.
-pub const OPENING_SPIN: f64 = 40.0;
-/// Damping of a spinning die, per second, and the speed at which it stops.
-pub const SPIN_DAMPING: f64 = 0.55;
-pub const SPIN_STOP: f64 = 2.0;
-/// How far the opening spin travels, degrees.
-pub fn opening_travel() -> f64 {
-    (OPENING_SPIN - SPIN_STOP) / SPIN_DAMPING
+/// Idle spin of the interactive viewers and the turning GIF, degrees per second: slow
+/// with the front of the die towards the viewer, fast round the back.
+pub const SPIN_SLOW: f64 = 10.0;
+pub const SPIN_FAST: f64 = 150.0;
+/// How quickly a spin returns to the idle speed after a flick, per second.
+pub const SPIN_RETURN: f64 = 0.55;
+
+/// Idle turning speed at `turn` degrees from the front view: a smooth curve from
+/// [`SPIN_SLOW`] facing the viewer to [`SPIN_FAST`] facing away.
+pub fn idle_speed(turn: f64) -> f64 {
+    let away = 0.5 - 0.5 * turn.to_radians().cos();
+    SPIN_SLOW + (SPIN_FAST - SPIN_SLOW) * away * away
 }
+
 /// Share of the rainbow colour in metal reflections.
 pub const IRIDESCENCE: f64 = 0.45;
 /// Size of the lights in sharp reflections, relative to their size elsewhere.
@@ -993,10 +997,24 @@ pub fn gif(shot: &Shot, o: &ShotOpts, frames: usize, seconds: f64) -> anyhow::Re
     use gif::{Encoder, Frame, Repeat};
     let lut = Lut::new(shot);
     let frames = frames.max(2);
+    // One turn at the idle speed curve, sampled at equal times: frames crowd at the front
+    // and thin out round the back.
+    const STEPS: usize = 3600;
+    let mut time = vec![0.0; STEPS + 1];
+    for k in 0..STEPS {
+        let a = (k as f64 + 0.5) * 360.0 / STEPS as f64;
+        time[k + 1] = time[k] + 1.0 / idle_speed(a);
+    }
+    let total = time[STEPS];
+    let angle_at = |t: f64| {
+        let k = time.partition_point(|&x| x < t * total).clamp(1, STEPS);
+        let (t0, t1) = (time[k - 1], time[k]);
+        (k as f64 - 1.0 + (t * total - t0) / (t1 - t0).max(1e-12)) * 360.0 / STEPS as f64
+    };
     let imgs: Vec<Image> = (0..frames)
         .map(|i| {
             let mut f = o.clone();
-            f.turn = o.turn + 360.0 * i as f64 / frames as f64;
+            f.turn = o.turn + angle_at(i as f64 / frames as f64);
             render_with(shot, &f, &lut)
         })
         .collect();
@@ -1150,7 +1168,7 @@ pub fn html(shot: &Shot, sc: &Scene, o: &ShotOpts) -> anyhow::Result<String> {
         "lights": light_table(),
         "iridescence": IRIDESCENCE,
         "view": {"spin": o.spin, "tilt": o.tilt, "turn": o.turn, "vivid": o.vivid, "zoom": o.zoom},
-        "spinning": {"opening": OPENING_SPIN, "damping": SPIN_DAMPING, "stop": SPIN_STOP},
+        "spinning": {"slow": SPIN_SLOW, "fast": SPIN_FAST, "back": SPIN_RETURN},
         "background": format!("#{:02x}{:02x}{:02x}", o.background[0], o.background[1], o.background[2]),
         "textures": {
             "vis": vis,
