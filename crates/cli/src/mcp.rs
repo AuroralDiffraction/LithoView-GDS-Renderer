@@ -42,7 +42,8 @@ fn tools() -> Value {
             json!({"thickness": {"type": "object", "description": "{\"met1\": 0.5}"}, "visible": {"type": "object", "description": "{\"poly\": false}"},
                 "color": {"type": "object", "description": "{\"met1\": \"#3366ff\"}"}, "opacity": {"type": "object", "description": "0 to 1, used by translucent views: {\"met1\": 0.2}"}, "map": {"type": "object", "description": "{\"68/20\": \"met1\"}"}}), json!([]), false),
         tool("view_top", "Top view (2D) as an image. Returns the exact window so pixels can be converted to um.",
-            json!({"region": region, "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
+            json!({"region": region, "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg, "pins": boolean("Draw the pins and text labels of the cell")}), json!([]), true),
+        tool("list_pins", "Pins and text labels of the current cell (not of the cells placed in it), with position, layer and height.", json!({}), json!([]), true),
         tool("view_section", "Vertical cross section along a line, as an image and optionally exact slab data.",
             json!({"line": line, "layers": layers, "hide": hide, "z_scale": number("Vertical exaggeration; default fills the image"),
                 "data": boolean("Also return every slab with layer, t0, t1, z0, z1 (um)"), "limit": int("Maximum slabs returned, default 2000"),
@@ -91,6 +92,7 @@ fn call(state: &mut Option<Session>, name: &str, a: &Value) -> Result<Vec<Value>
         }
         "set_layers" => vec![text(&ops::set_layers(s, a)?)],
         "view_top" => image(ops::top(s, a)?),
+        "list_pins" => vec![text(&ops::pins(s)?)],
         "view_section" => image(ops::cut(s, a, false)?),
         "view_3d" => image(ops::view3d(s, a)?),
         "query_region" => vec![text(&ops::query(s, a)?)],
@@ -173,7 +175,7 @@ mod tests {
                 "set_layers" => json!({"thickness": {"M1": 0.5}, "visible": {"poly": true}, "opacity": {"M1": 0.2}, "map": {"68/20": "Metal1"}}),
                 "query_region" => json!({"region": [0, 0, 2, 2]}),
                 "view_section" => json!({"data": true, "width": 300, "height": 200}),
-                "view_top" => json!({"width": 200, "height": 150}),
+                "view_top" => json!({"width": 200, "height": 150, "pins": true}),
                 "view_3d" => json!({"width": 200, "height": 150, "translucent": true}),
                 _ => json!({}),
             };

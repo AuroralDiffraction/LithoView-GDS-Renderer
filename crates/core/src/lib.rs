@@ -14,6 +14,7 @@ pub mod gds;
 pub mod geom;
 pub mod html;
 pub mod image;
+pub mod labels;
 pub mod mesh;
 pub mod palette;
 pub mod pick;

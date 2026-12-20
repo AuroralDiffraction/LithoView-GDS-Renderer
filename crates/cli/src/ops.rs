@@ -108,6 +108,7 @@ pub fn top(s: &Session, a: &Value) -> Result<Rendered> {
         mask,
         min_px: num(a, "detail_px")?.unwrap_or(2.0),
         decorations: !flag(a, "plain", false),
+        pins: flag(a, "pins", false),
     };
     let img = cpu2d::render(&s.scene, &o);
     let v = cpu2d::frame(&r, width, height, if region.is_some() { 0.0 } else { 0.04 });
@@ -280,4 +281,16 @@ pub fn set_layers(s: &mut Session, a: &Value) -> Result<Value> {
         s.set_tech(t)?;
     }
     Ok(json!(s.layers()))
+}
+
+/// Pins and text labels of the viewed cell, in um.
+pub fn pins(s: &Session) -> Result<Value> {
+    let sc = &s.scene;
+    let k = sc.dbu();
+    let pins: Vec<Value> = sc
+        .pins()
+        .iter()
+        .map(|p| json!({"text": p.text, "at_um": [p.at.0 * k, p.at.1 * k], "layer": p.layer.map(|l| sc.tech.layers[l].id.clone()), "z_um": p.z}))
+        .collect();
+    Ok(json!({"cell": sc.lib.cells[sc.top].name, "pins": pins}))
 }

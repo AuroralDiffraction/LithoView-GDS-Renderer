@@ -131,6 +131,9 @@ enum Cmd {
         /// Merge detail smaller than this many pixels
         #[arg(long)]
         detail_px: Option<f64>,
+        /// Draw the pins and text labels of the cell
+        #[arg(long)]
+        pins: bool,
     },
     /// Cross section as PNG, SVG or JSON
     Section {
@@ -370,11 +373,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{} cells in total", c["total"]);
             }
         }
-        Cmd::Top { src, sel, pic, region: r, detail_px } => {
+        Cmd::Top { src, sel, pic, region: r, detail_px, pins } => {
             if ext(&pic.output) != "png" {
                 bail!("top views are written as .png");
             }
-            let a = args(&sel, Some(&pic), json!({"region": region(&r)?, "detail_px": detail_px}));
+            let a = args(&sel, Some(&pic), json!({"region": region(&r)?, "detail_px": detail_px, "pins": pins}));
             save(&pic, ops::top(&src.open()?, &a)?, t)?;
         }
         Cmd::Section { src, sel, pic, line, z_scale } => {

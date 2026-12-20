@@ -223,6 +223,10 @@ impl Real {
 }
 
 struct Doc {
+    /// Show the pins and text of the viewed cell.
+    labels: bool,
+    /// Those labels, and what they were made for (viewed cell and explode).
+    pins: (String, Vec<litho_core::labels::Pin>),
     /// Realistic die shot in the 3D pane.
     realistic: bool,
     real: Option<Real>,
@@ -327,6 +331,17 @@ fn rgb(c: [u8; 3]) -> Color32 {
 }
 
 impl Doc {
+    /// Labels of the viewed cell, made again when the cell or the stack heights change.
+    /// Only those on visible layers.
+    fn pins(&mut self) -> Vec<litho_core::labels::Pin> {
+        let sc = &self.s.scene;
+        let key = format!("{} {} {}", sc.top, sc.explode, sc.solids.iter().map(|s| s.z1).sum::<f64>());
+        if self.pins.0 != key {
+            self.pins = (key, sc.pins());
+        }
+        self.pins.1.iter().filter(|p| p.layer.is_none_or(|l| sc.tech.layers[l].visible)).cloned().collect()
+    }
+
     fn new(s: Session) -> Doc {
         let e = s.scene.extent();
         let y = e.center().1;
@@ -338,6 +353,8 @@ impl Doc {
         };
         let cam = cpu3d::default_camera(&s.scene, s.scene.visible_mask(false), None, 30.0, 35.0, 1.0, 1.4);
         Doc {
+            labels: true,
+            pins: (String::new(), vec![]),
             realistic: false,
             real: None,
             real_job: None,
@@ -569,7 +586,7 @@ impl App {
         }
         let Some(path) = dlg.save_file() else { return };
         let sc = d.s.scene.clone();
-        let (cam, cut, window, substrate, cut3d, center, scale) = (d.cam, d.cut, d.window, d.substrate, d.cut3d, d.center, d.scale);
+        let (cam, cut, window, substrate, cut3d, center, scale, pins) = (d.cam, d.cut, d.window, d.substrate, d.cut3d, d.center, d.scale, d.labels);
         self.status = format!("Writing {} ...", path.display());
         self.run(ctx, move || {
             let go = || -> anyhow::Result<String> {
@@ -587,6 +604,7 @@ impl App {
                             mask: sc.visible_mask(true),
                             min_px: 2.0,
                             decorations: true,
+                            pins,
                         };
                         std::fs::write(&path, cpu2d::render(&sc, &o).png()?)?;
                     }
@@ -692,6 +710,7 @@ impl App {
                     d.set_cut((c.0, r.y0), (c.0, r.y1));
                 }
                 ui.checkbox(&mut d.cut3d, "Cut 3D").on_hover_text("Open the 3D view along the section line (X)");
+                ui.checkbox(&mut d.labels, "Labels").on_hover_text("Show the pins and text of the cell being viewed (L)");
                 ui.checkbox(&mut d.s.scene.tech.translucent, "Translucent")
                     .on_hover_text("See through the layers (T). Set the opacity of each one in the layer panel.");
                 ui.menu_button("3D options", |ui| {
@@ -850,6 +869,7 @@ impl App {
                 mask,
                 min_px: 2.0,
                 decorations: false,
+                pins: false,
             };
             let img = cpu2d::render(&d.s.scene, &o);
             let img = egui::ColorImage::from_rgb([w, h], img.px.as_flattened());
@@ -1294,6 +1314,11 @@ impl App {
             paint.circle(p, 5.0, Color32::from_rgb(30, 34, 41), Stroke::new(1.5, Color32::WHITE));
             paint.text(p + Vec2::new(0.0, -8.0), Align2::CENTER_BOTTOM, t, FontId::proportional(13.0), Color32::WHITE);
         }
+        if d.labels {
+            let pins = d.pins();
+            let sc = &d.s.scene;
+            draw_pins(&paint, rect, &pins, |p| Some(to_screen((p.at.0, p.at.1))), |l| sc.tech.rgb(l));
+        }
         scale_bar(&paint, rect, 14.0, scale / dbu);
         if let Some(p) = resp.hover_pos() {
             let w = to_world(p, center, scale);
@@ -1561,6 +1586,26 @@ impl App {
         paint.image(id, rect, egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         tag(&paint, rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, "3D");
         layer_planes(d, &paint, rect, mask);
+        if d.labels {
+            let cam = d.cam;
+            let (r3, u3, f3) = cam.basis();
+            let eye = cam.eye();
+            let focal = rect.height() as f64 * 0.5 / (cam.fov_y.to_radians() * 0.5).tan();
+            let near = cam.distance * 1e-3;
+            let pins = d.pins();
+            let sc = &d.s.scene;
+            draw_pins(
+                &paint,
+                rect,
+                &pins,
+                |p| {
+                    let v = DVec3::new(p.at.0 * dbu, p.at.1 * dbu, p.z * cam.z_scale) - eye;
+                    let z = v.dot(f3);
+                    (z > near).then(|| rect.center() + Vec2::new((v.dot(r3) / z * focal) as f32, (-v.dot(u3) / z * focal) as f32))
+                },
+                |l| sc.rgb3(l),
+            );
+        }
         // The orbit centre is always the surface in the middle of the view.
         if resp.dragged() {
             let c = rect.center();
@@ -1978,6 +2023,9 @@ impl App {
             if hit(Key::X) {
                 d.cut3d = !d.cut3d;
             }
+            if hit(Key::L) {
+                d.labels = !d.labels;
+            }
         }
     }
     fn screenshot(&mut self, ctx: &egui::Context) {
@@ -2020,6 +2068,39 @@ fn count(n: f64) -> String {
 }
 
 /// Exploded view: outlines of the layer planes and their names, on top of the 3D image.
+/// Draws labels where `at` puts them on screen: a dot in the layer's colour and the text
+/// on a dark backdrop. Labels that would overlap one already drawn are left out.
+fn draw_pins(
+    paint: &egui::Painter,
+    rect: egui::Rect,
+    pins: &[litho_core::labels::Pin],
+    at: impl Fn(&litho_core::labels::Pin) -> Option<Pos2>,
+    color: impl Fn(usize) -> [u8; 3],
+) {
+    let font = FontId::proportional(12.0);
+    let mut taken: Vec<egui::Rect> = vec![];
+    for p in pins {
+        let Some(s) = at(p).filter(|s| rect.contains(*s)) else { continue };
+        let g = paint.layout_no_wrap(p.text.clone(), font.clone(), Color32::WHITE);
+        let size = g.size() + Vec2::new(8.0, 4.0);
+        let mut r = egui::Rect::from_min_size(s + Vec2::new(6.0, -size.y / 2.0), size);
+        // Near the right edge the text goes left of the dot.
+        if r.right() > rect.right() - 2.0 {
+            r = r.translate(Vec2::new(-size.x - 12.0, 0.0));
+        }
+        if taken.iter().any(|t| t.intersects(r)) {
+            continue;
+        }
+        taken.push(r);
+        let c = p.layer.map_or([235, 235, 235], &color);
+        let c = Color32::from_rgb(c[0], c[1], c[2]);
+        paint.circle(s, 3.0, c, Stroke::new(1.0, Color32::from_black_alpha(200)));
+        paint.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(16, 18, 22, 200));
+        paint.rect_stroke(r, 3.0, Stroke::new(1.0, c.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+        paint.galley(r.min + Vec2::new(4.0, 2.0), g, Color32::WHITE);
+    }
+}
+
 fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
     {
         let planes = d.s.scene.layer_planes(mask);
