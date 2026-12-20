@@ -52,6 +52,8 @@ fn tools() -> Value {
             json!({"region": region, "cut": line, "azimuth": number("Degrees; 0 looks along +y"), "elevation": number("Degrees above the wafer"),
                 "zoom": number("1 fits the region"), "z_scale": number("Vertical exaggeration"), "explode": number("Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout"), "substrate": boolean("Translucent silicon, default true"), "translucent": boolean("See through wires and vias to the devices below; opacities come from set_layers"),
                 "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
+        tool("list_nets", "Connectivity of the current cell. Without arguments: the nets named by its labels, with layers, size and how many pins of placed cells they reach. With `net` (a label or netN) or `at` ([x, y] um): that one net, with the pins it reaches; `at` also gives the layer, source cell and blocks there.",
+            json!({"net": string("Net name"), "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "x,y in um"}, "layers": layers, "hide": hide, "limit": int("Most pins listed, default 100")}), json!([]), true),
         tool("query_region", "Polygons touching a region, with layer, source cell, z range and points in um, and the placed blocks (cell instances) under its centre, outermost first.",
             json!({"region": region, "layers": layers, "hide": hide, "limit": int("Default 200")}), json!(["region"]), true),
         tool("export_model", "Write a file: .glb, .obj, .stl (3D model) or .html (interactive three.js viewer).",
@@ -96,6 +98,7 @@ fn call(state: &mut Option<Session>, name: &str, a: &Value) -> Result<Vec<Value>
         "view_section" => image(ops::cut(s, a, false)?),
         "view_3d" => image(ops::view3d(s, a)?),
         "query_region" => vec![text(&ops::query(s, a)?)],
+        "list_nets" => vec![text(&ops::nets(s, a)?)],
         "export_model" => vec![text(&ops::export(s, a)?)],
         _ => bail!("unknown tool {name}"),
     })
