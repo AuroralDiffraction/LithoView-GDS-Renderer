@@ -366,7 +366,117 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
             });
         }
     }
-    img.shrink(aa)
+    // Exploded view: a translucent sheet with an outline under each rising group.
+    let sheets = layer_sheets(sc, o, &ras, &solid, &mut img);
+    let mut img = img.shrink(aa);
+    sheet_labels(&mut img, &sheets, aa);
+    img
+}
+
+/// Colour of the exploded view's planes and their outlines, as in the viewers.
+const PLANE: [u8; 3] = [205, 212, 224];
+const PLANE_MARGIN: f64 = 0.04;
+
+/// Draws the planes of [`Scene::layer_planes`] where nothing solid is in front of them.
+/// Returns each plane's name and the screen position of its rightmost corner, top plane
+/// first, in supersampled pixels.
+fn layer_sheets(sc: &Scene, o: &Opts3d, ras: &Raster, solid: &[u64], img: &mut Image) -> Vec<(String, String, [f64; 2])> {
+    let planes = sc.layer_planes(o.mask);
+    if planes.is_empty() {
+        return vec![];
+    }
+    let dbu = sc.dbu();
+    let e = sc.extent().scale(dbu);
+    let m = PLANE_MARGIN * e.w().max(e.h());
+    let (x0, y0, x1, y1) = (e.x0 - m, e.y0 - m, e.x1 + m, e.y1 + m);
+    let zs = o.camera.z_scale;
+    let (w, h) = (ras.w, ras.h);
+    let (bx, by, bz) = ras.basis;
+    let eye = ras.eye;
+    let zp: Vec<f64> = planes.iter().map(|p| p.z * zs - 0.002).collect();
+    let tint = plane_tint(o.background);
+    img.px.par_iter_mut().enumerate().for_each(|(i, px)| {
+        let (x, y) = ((i % w) as f64 + 0.5 - w as f64 * 0.5, (i / w) as f64 + 0.5 - h as f64 * 0.5);
+        // Scaled so that its depth along the view axis is 1: inverse depth is 1 / t.
+        let d = bx * (x / ras.focal) - by * (y / ras.focal) + bz;
+        let v = solid[i];
+        let front = if v == FAR { 0.0 } else { f32::from_bits(!((v >> 32) as u32)) as f64 };
+        // Nearest plane last, so it paints over the ones behind it.
+        let mut hits: Vec<(f64, f32)> = vec![];
+        for &z in &zp {
+            if d.z.abs() < 1e-12 {
+                continue;
+            }
+            let t = (z - eye.z) / d.z;
+            if t <= 0.0 || 1.0 / t < front {
+                continue;
+            }
+            let (px_, py_) = (eye.x + d.x * t, eye.y + d.y * t);
+            if px_ < x0 || px_ > x1 || py_ < y0 || py_ > y1 {
+                continue;
+            }
+            // Outline within about a pixel of the edge.
+            let edge = (px_ - x0).min(x1 - px_).min(py_ - y0).min(y1 - py_) < 1.2 * t / ras.focal;
+            hits.push((t, if edge { 0.45 } else { 0.07 }));
+        }
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, a) in hits {
+            *px = crate::image::mix(*px, tint, a);
+        }
+    });
+    let project = |p: DVec3| -> Option<[f64; 2]> {
+        let q = p - eye;
+        let iz = q.dot(bz);
+        (iz > 0.0).then(|| [w as f64 * 0.5 + q.dot(bx) / iz * ras.focal, h as f64 * 0.5 - q.dot(by) / iz * ras.focal])
+    };
+    planes
+        .iter()
+        .zip(&zp)
+        .rev()
+        .filter_map(|(p, &z)| {
+            let c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().filter_map(|&(x, y)| project(DVec3::new(x, y, z))).max_by(|a, b| a[0].total_cmp(&b[0]))?;
+            Some((p.name.clone(), p.short.clone(), c))
+        })
+        .collect()
+}
+
+/// Light sheets on a dark backdrop, slate ones on a light backdrop.
+fn plane_tint(bg: [u8; 3]) -> [u8; 3] {
+    if crate::image::luma(bg) > 0.5 { [70, 80, 96] } else { PLANE }
+}
+
+/// Names in one column right of the planes, joined to their corners by leader lines. Short
+/// names when the full ones do not fit; where two would collide the upper plane wins.
+fn sheet_labels(img: &mut Image, sheets: &[(String, String, [f64; 2])], aa: usize) {
+    if sheets.is_empty() {
+        return;
+    }
+    let k = (img.h / 700).max(1);
+    let (cw, lh) = (8.0 * k as f64, 8.0 * k as f64);
+    let pts: Vec<[f64; 2]> = sheets.iter().map(|s| [s.2[0] / aa as f64, s.2[1] / aa as f64]).collect();
+    let col = pts.iter().map(|p| p[0]).fold(f64::MIN, f64::max) + 4.0 * cw;
+    let room = img.w as f64 - col - cw;
+    let long = sheets.iter().map(|s| s.0.chars().count()).max().unwrap_or(0) as f64 * cw;
+    let short = room < long;
+    let light = crate::image::luma(img.px[0]) > 0.5;
+    let (tint, back, text) = if light { ([70, 80, 96], [248, 249, 251], [30, 34, 40]) } else { (PLANE, [20, 22, 26], [230, 234, 240]) };
+    let mut taken: Vec<f64> = vec![];
+    for (s, p) in sheets.iter().zip(&pts) {
+        let y = p[1] - lh * 0.5;
+        if taken.iter().any(|t| (t - y).abs() < lh * 1.6) || y < 0.0 || y + lh > img.h as f64 {
+            continue;
+        }
+        taken.push(y);
+        let name = if short { &s.1 } else { &s.0 };
+        // Leader line from the corner to the name.
+        let n = (col - p[0]).max(0.0) as usize;
+        for i in 0..n {
+            img.fill(p[0] + i as f64 + 3.0, p[1], 1.0, 1.0, tint, 0.5);
+        }
+        let tw = name.chars().count() as f64 * cw;
+        img.fill(col - 3.0, y - 3.0, tw + 6.0, lh + 6.0, back, 0.75);
+        img.text(col, y, name, text, k);
+    }
 }
 
 fn draw_box(ras: &Raster, r: &Rect, z0: f64, z1: f64, rgb: [u8; 3], cov: f32, clips: &[Plane]) {
