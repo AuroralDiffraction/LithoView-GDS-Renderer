@@ -45,6 +45,10 @@ struct Source {
     /// Colours: pdk, klayout, okabe-ito, tol-muted, tol-vibrant or viridis (metals by height)
     #[arg(long)]
     palette: Option<String>,
+    /// Draw the silicon as thick as the die (300 um unless --thickness die=...). By default
+    /// it is a thin slab under the wells
+    #[arg(long)]
+    die_to_scale: bool,
 }
 
 impl Source {
@@ -62,6 +66,7 @@ impl Source {
         if let Some(p) = &self.palette {
             litho_core::palette::apply(&mut s.scene.tech, p)?;
         }
+        s.scene.tech.die_to_scale |= self.die_to_scale;
         for n in &s.notes {
             eprintln!("note: {n}");
         }

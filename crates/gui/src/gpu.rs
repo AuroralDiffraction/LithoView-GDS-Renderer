@@ -536,7 +536,7 @@ impl Gpu {
             sc.top,
             sc.lib,
             f.substrate,
-            sc.tech.die_thickness,
+            sc.die_depth(),
             f.cut.map(|c| (c.0, c.1.slabs.len(), c.1.slabs.as_ptr())),
             f.trench,
             f.look

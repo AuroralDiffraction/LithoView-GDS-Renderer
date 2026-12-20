@@ -92,6 +92,10 @@ pub struct SCell {
     pub cov: Vec<Cov>,
 }
 
+/// Depth of the silicon below the surface when the die is not drawn to scale, as a share
+/// of the layout size.
+pub const THIN_DIE: f64 = 0.04;
+
 /// Exploded view: colour and opacity of contacts and vias, which become thin connectors
 /// between the layers they join. Faint, so that the metals lead.
 pub const CONNECTOR: [u8; 3] = [154, 163, 173];
@@ -293,7 +297,17 @@ impl Scene {
     /// so a thick die does not dwarf an exaggerated stack. Never above `z_range`.
     pub fn die_bottom(&self, mask: u64, z_scale: f64) -> f64 {
         let lo = self.z_range(mask).0;
-        lo * z_scale - (self.tech.die_thickness + lo).max(0.0)
+        lo * z_scale - (self.die_depth() + lo).max(0.0)
+    }
+    /// Silicon drawn from the surface down, um: the die thickness when it is to scale,
+    /// otherwise a slab of [`THIN_DIE`] of the layout size, never more than the die.
+    pub fn die_depth(&self) -> f64 {
+        if self.tech.die_to_scale {
+            return self.tech.die_thickness;
+        }
+        let e = self.extent();
+        let size = e.w().max(e.h()) * self.dbu();
+        (THIN_DIE * size).max(1.0).min(self.tech.die_thickness)
     }
     pub fn dbu(&self) -> f64 {
         self.lib.dbu_um
