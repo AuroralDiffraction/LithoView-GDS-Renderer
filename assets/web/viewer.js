@@ -20,13 +20,36 @@ let explode = meta.explode || 0; // spread of the layers above the silicon, as a
 let layoutSize = 0; // set once the layout is read; until then nothing is exploded
 let solids = [];
 function thick(kind) { return Math.max(...tech.layers.filter(l => l.kind === kind).map(l => l.thickness), -Infinity); }
+const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
 function sti() { const t = thick('active'); return t > 0 ? t : 0.3; }
 // The group a layer rises with in the exploded view, or null where it stays.
 function liftOf(i) {
   const k = tech.layers[i].kind;
   if (k === 'well' || k === 'deep_well') return 'wells';
   if (k === 'diffusion' || k === 'channel' || k === 'gate_oxide' || k === 'poly') return 'devices';
+  if (k === 'custom') {
+    const a = anchorOf(i);
+    if (a < 0) return null;
+    const g = liftOf(a);
+    return g === null || (g.startsWith('layer') && tech.layers[i].place.side !== 'level') ? 'layer' + i : g;
+  }
   return ['metal', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
+}
+// Added layers sit above, level with or below another layer, or the silicon (-1).
+function anchorOf(i) {
+  const p = tech.layers[i].place;
+  return p && p.of !== 'silicon' ? tech.layers.findIndex(l => l.id === p.of && !flat(l.kind)) : -1;
+}
+// Room that added layers need above and below a layer, as Tech::room does.
+function room(id, t, depth = 0) {
+  let up = 0, down = 0;
+  if (depth <= 32) for (const l of tech.layers) {
+    if (l.kind !== 'custom' || !l.place || l.place.of !== id) continue;
+    const [a, b] = room(l.id, l.thickness, depth + 1);
+    if (l.place.side === 'above') up = Math.max(up, l.thickness + a);
+    else if (l.place.side === 'level') { up = Math.max(up, l.thickness + a - t); down = Math.max(down, b); } else down = Math.max(down, l.thickness + b);
+  }
+  return [up, down];
 }
 // Exploded, contacts and vias are faint grey connectors between the layers they join.
 const isConnector = i => ['contact', 'via'].includes(tech.layers[i].kind);
@@ -45,15 +68,20 @@ function stack() {
   const junction = Math.min(or(thick('diffusion'), 0.1), S * 0.9), channel = Math.min(or(thick('channel'), 0.02), junction * 0.9);
   const oxide = or(thick('gate_oxide'), tech.gate_oxide);
   const ptop = oxide + (poly >= 0 ? tech.layers[poly].thickness : 0);
-  let z = ptop, floor = 0, mim = null;
+  let z = ptop, floor = 0, mim = null, below = null;
+  // Added layers make the dielectric they lie in thick enough to hold them.
+  const above = l => l ? room(l.id, l.thickness)[0] : 0;
+  const under = i => { const m = tech.layers.slice(i).find(l => l.kind === 'metal'); return m ? room(m.id, m.thickness)[1] : 0; };
+  const hold = (top, base, need) => need > 1e-9 ? Math.max(top, base + need + 0.05) : top;
+  const body = (l, i, z0, z1, part = false) => {
+    const h = Math.max(z1 - z0, 0);
+    let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
+    if (!(sh > 0)) sh = h;
+    sh = Math.min(Math.max(sh, 0), h);
+    return { layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 };
+  };
   tech.layers.forEach((l, i) => {
-    const t = l.thickness, push = (z0, z1, part = false) => {
-      const h = Math.max(z1 - z0, 0);
-      let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
-      if (!(sh > 0)) sh = h;
-      sh = Math.min(Math.max(sh, 0), h);
-      out.push({ layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 });
-    };
+    const t = l.thickness, push = (z0, z1, part) => out.push(body(l, i, z0, z1, part));
     switch (l.kind) {
       case 'well': {
         // Below the isolation, then up to the junctions and up to the channels.
@@ -65,17 +93,30 @@ function stack() {
       case 'channel': push(-channel, 0); break;
       case 'gate_oxide': push(0, oxide); break;
       case 'poly': push(oxide, oxide + t); break;
-      case 'contact': push(0, ptop + t); if (poly >= 0) push(ptop, ptop + t); z = ptop + t; break;
-      case 'metal': push(z, z + t); z += t; floor = z; mim = null; break;
-      case 'mim': push(z + tech.mim_dielectric, z + tech.mim_dielectric + t); mim = z + tech.mim_dielectric + t; break;
+      case 'contact': {
+        const d = under(i), top = hold(hold(ptop + t, ptop, above(tech.layers[poly]) + d), 0, room('silicon', 0)[0] + d);
+        push(0, top); if (poly >= 0) push(ptop, top); z = top; break;
+      }
+      case 'metal': push(z, z + t); z += t; floor = z; mim = null; below = l; break;
+      case 'mim': push(z + tech.mim_dielectric, z + tech.mim_dielectric + t); mim = [z + tech.mim_dielectric + t, l]; break;
       case 'via': {
-        const top = Math.max(z + t, mim === null ? 0 : mim + 0.05);
-        push(floor, top); if (mim !== null) push(mim, top); z = top; break;
+        const d = under(i);
+        let top = hold(Math.max(z + t, mim ? mim[0] + 0.05 : 0), floor, above(below) + d);
+        if (mim) top = hold(top, mim[0], above(mim[1]) + d);
+        push(floor, top); if (mim) push(mim[0], top); z = top; break;
       }
       case 'pad': push(z, z + t); break;
       default: push(0, 0);
     }
   });
+  // Added layers follow once every anchor has its height, anchors first.
+  const todo = tech.layers.map((_, i) => i).filter(i => tech.layers[i].kind === 'custom');
+  while (todo.length) {
+    const [i] = todo.splice(Math.max(todo.findIndex(i => !todo.includes(anchorOf(i))), 0), 1), l = tech.layers[i], t = l.thickness;
+    const q = out.find(q => q.layer === anchorOf(i)), z0 = q ? q.z0 : 0, z1 = q ? q.z1 : 0, side = l.place?.side;
+    const a = side === 'level' ? z0 : side === 'below' ? z0 - t : z1;
+    out[out.findIndex(q => q.layer === i)] = body(l, i, a, a + t);
+  }
   // Exploded view: groups rise one gap above the last, as Tech::explode does: wells, then
   // the transistors (poly, oxide, channels, diffusion, taps) in one piece, then the back end.
   const spread = explode * layoutSize;
@@ -99,7 +140,6 @@ function stack() {
   solids = out;
 }
 stack();
-const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
 const shown = s => { const l = tech.layers[solids[s].layer]; return l.visible && !flat(l.kind); };
 const solidOf = id => solids.findIndex(s => tech.layers[s.layer].id === id);
 function zRange() {

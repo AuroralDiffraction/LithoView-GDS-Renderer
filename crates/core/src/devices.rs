@@ -168,7 +168,7 @@ struct Derive<'a> {
 }
 
 /// Transforms a polygon and makes it counter-clockwise.
-fn moved(p: &[Pt], xf: &Xf) -> Vec<Pt> {
+pub(crate) fn moved(p: &[Pt], xf: &Xf) -> Vec<Pt> {
     let mut v: Vec<Pt> = p
         .iter()
         .map(|q| {
@@ -198,15 +198,15 @@ fn block_rect(r: &Ref, b: &Rect, k: Block) -> Rect {
     }
     array_rect(&r.xf.rect(b), r.col, r.row, (k.0, k.1), (k.2, k.3))
 }
-fn whole(r: &Ref) -> Block {
+pub(crate) fn whole(r: &Ref) -> Block {
     (0, r.cols, 0, r.rows)
 }
-fn element(r: &Ref, i: i64, j: i64) -> Xf {
+pub(crate) fn element(r: &Ref, i: i64, j: i64) -> Xf {
     let (i, j) = (i as f64, j as f64);
     r.xf.shifted(r.col[0] * i + r.row[0] * j, r.col[1] * i + r.row[1] * j)
 }
 /// Visits the array elements whose child extent `b` overlaps `q` in the parent.
-fn elements(r: &Ref, b: &Rect, q: &Rect, k: Block, f: &mut dyn FnMut(u32, u32)) {
+pub(crate) fn elements(r: &Ref, b: &Rect, q: &Rect, k: Block, f: &mut dyn FnMut(u32, u32)) {
     if !block_rect(r, b, k).overlaps(q) {
         return;
     }

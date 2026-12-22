@@ -45,7 +45,9 @@ Started without a file, it offers two built-in examples to try:
 | Follow a net | Click a wire, in either view. Its net lights up through every layer, down to the transistors, and the rest dims. A panel lists its layers and the pins of placed cells it reaches. Click elsewhere or press Esc to clear |
 | List shapes at a point | Click in the top view where there is no wire. Esc closes the list |
 | Change thickness, colour, visibility | Layer panel. Double-click a name to isolate a layer. The *…* button at the end of a row sets the sidewall angle and etch depth; it shows the angle when the walls are not vertical. *Walls > Typical angles* sets all at once: metals 5°, poly 2° and MiM 3° narrower at the top, contacts and vias 3° wider at the top (etched holes), silicon vertical. These are round values inside published ranges, not data for a specific process |
-| Use another process | *Process > Load layer map*, or drop the file on the window. *Edit layer assignment* sets layers by hand |
+| Use another process | *Process > Load layer map*, or drop the file on the window, also together with the GDSII file or before it |
+| Say what each layer is | *Process > Layer mapper*. It opens by itself for a file with unknown layer numbers and after a layer map is loaded. See [The layer mapper](#the-layer-mapper) |
+| Add a layer of your own | *+ Layer* at the top of the layer panel, or *Added layers* in the mapper |
 
 ![Pin labels of the OTA in the top and 3D views](docs/labels.png)
 ![The OTA's outp net selected: it runs from the PMOS and cascode drains to the gate of the common-mode sense transistor](docs/nets.png)
@@ -62,6 +64,7 @@ Coordinates are micrometres. Any common layer name works: `met1`, `M1`, `MET1`, 
 
 ```powershell
 lithoview info chip.gds
+lithoview identify chip.gds
 lithoview top chip.gds -o top.png --region 60,60,80,74 --layers met*,via*
 lithoview top chip.gds -o pins.png --pins --cell sky130_fd_sc_hd__mux4_2
 lithoview section chip.gds -o cut.svg --line 60,62,80,62
@@ -76,6 +79,7 @@ lithoview nets chip.gds --net clk
 lithoview nets chip.gds --at 60.2,61.5 --layers met1
 ```
 
+- `identify` lists every GDS layer with what its shapes suggest, how sure that is, the next best guesses and the reason.
 - `query` also lists the placed blocks under the centre of the region, outermost first.
 - `nets` lists the nets named by the cell's labels; `--net` or `--at` gives one net with its layers and the pins of placed cells it reaches. See [Connectivity](#connectivity).
 - `section` also writes `.json` with exact slabs (layer, start, end, bottom, top).
@@ -137,7 +141,7 @@ In the desktop viewer, press *Realistic* at the top of the 3D pane. The material
 claude mcp add lithoview -- C:\projects\LithoAwareGDSIIRenderer\target\release\lithoview.exe mcp
 ```
 
-The agent can open a layout, look at it (`view_top`, `view_section`, `view_3d` return images), measure it (`query_region`, or `view_section` with `data: true`), read the pins of the current cell (`list_pins`, or `view_top` with `pins: true`), trace nets (`list_nets`), change the stack and opacities (`set_layers`) and write models (`export_model`).
+The agent can open a layout, look at it (`view_top`, `view_section`, `view_3d` return images), measure it (`query_region`, or `view_section` with `data: true`), read the pins of the current cell (`list_pins`, or `view_top` with `pins: true`), trace nets (`list_nets`), check what each GDS layer is (`identify_layers`), change the stack and opacities (`set_layers`) and write models (`export_model`).
 
 ## From masks to devices
 
@@ -195,7 +199,44 @@ For other processes, use one of these:
 - `--map 68/20=M1` for single layers.
 - `lithoview tech sky130 > my.json`, edit, then `--tech my.json`. This is the way to enter real thicknesses.
 
+Without any of these, layers are identified from their shapes.
+
 Layers without a place in the stack are drawn in the top view only.
+
+### The layer mapper
+
+![The layer mapper on a file with unknown layer numbers](docs/layer-mapper.png)
+
+The left side lists every GDS layer and what it stands for. The right side shows the selected layer over the faint rest of the layout, a cut along the yellow line, and what else the layer could be. Everything updates as you change it; the main views follow when you press *Apply*. Drag and wheel move around in the preview, and *Next place* jumps to other shapes of the layer.
+
+- **Unknown layer numbers.** Layers are identified from their shapes and marked *sure*, *likely* or *unsure*.
+- **With a layer map.** Names decide. A layer whose shapes clearly say something else is marked, and so is one that the map leaves out.
+- **Built-in process.** The numbers decide, unless the shapes contradict them, as when another process uses the same numbers.
+
+How shapes give a layer away:
+
+| Layer | Recognised by |
+|---|---|
+| Contact, vias | Small identical squares |
+| Poly, active | The two layers that cross each other and share the contacts, never both under one contact. Poly is the narrower one |
+| Metal 1 | Covers every contact |
+| Metal *n* | Covers the vias that also lie in the metal below. The chain goes on for as many metals as there are |
+| N+ and P+ implant | Divide the active silicon between them |
+| N-well | Large areas that hold all gates of one type |
+| Pins, labels, markers | Lie inside another layer with the same number |
+
+Shapes cannot tell a local interconnect from a first metal, so for SKY130 it would be called metal 1 and every metal above would count one higher (the numbers of SKY130 are known, so this only matters for unknown files). Layouts without transistors, such as a single bipolar device, give little to go by. In a layout with only one kind of well and implant, which one is n and which is p follows from the usual larger size of PMOS gates.
+
+### Added layers
+
+An added layer is computed from others with OR, AND, NOT and XOR, step by step, for example `poly and active not nwell`. It lies on top of, level with or under another layer or the silicon, and the layers above make room for it; or it is drawn in the top view only. It starts with defaults (a copy of the top metal, 0.1 µm thick, on top of it, in the colour that differs most from those in use), so there is always something to see in the preview. Added layers appear in all views and exports and are saved with *Process > Save stack*. In a stack file they look like this:
+
+```json
+{ "id": "silicide", "name": "Gate silicide", "kind": "custom", "thickness": 0.03, "color": "#ff8c7c",
+  "formula": "poly and active", "place": { "side": "above", "of": "poly" } }
+```
+
+`side` is `above`, `level` or `below`; `of` is a layer id or `silicon`. Operands are layer ids or GDS numbers such as `81/4`. With `"kind": "marker"` the layer is drawn in the top view only and needs no `place`. Formulas other than plain OR work on flattened shapes, up to three million of them.
 
 ### Die thickness
 
@@ -217,6 +258,8 @@ That file describes a four-metal process and gives both wells the same colour. T
 | Tol muted | `tol-muted` | Colour-blind safe ([Paul Tol, Colour Schemes](https://sronpersonalpages.nl/~pault/)) |
 | Tol vibrant | `tol-vibrant` | High contrast |
 | Metals by height | `viridis` | Metals from violet to yellow bottom to top; useful in exploded views |
+
+Click a colour in the layer panel to choose from 104 colours; those in use carry a dot. *Next free colour* takes the one that differs most from all others. There are 20 metal colours, and further metals and added layers get free ones.
 
 ## How it stays fast
 
@@ -251,6 +294,7 @@ Measured on an i7-14700KF and RTX 4070 Ti SUPER. Top and 3D are software renders
 |---|---|
 | `crates/core` | Parser, stack, hierarchy, traversal, sections, meshes, exporters, software renderers |
 | `crates/cli` | Command line and MCP server; both call `ops.rs` |
+| `crates/core/src/identify.rs`, `custom.rs` | Layer identification from shapes, added layers |
 | `crates/gui` | GUI and GPU renderer |
 | `assets/tech` | Process stacks |
 | `assets/web` | HTML viewer and bundled three.js (MIT) |

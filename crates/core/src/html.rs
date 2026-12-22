@@ -37,7 +37,7 @@ fn drawn(lib: &crate::gds::Library) -> Vec<f64> {
     let mut n = vec![0.0; lib.cells.len()];
     for &c in &lib.order {
         let cell = &lib.cells[c];
-        n[c] = cell.sets.iter().filter(|s| s.key.0 != crate::devices::DERIVED).map(|s| s.len() as f64).sum::<f64>()
+        n[c] = cell.sets.iter().filter(|s| !crate::custom::computed(s.key)).map(|s| s.len() as f64).sum::<f64>()
             + cell.refs.iter().map(|r| n[r.cell as usize] * r.cols as f64 * r.rows as f64).sum::<f64>();
     }
     n

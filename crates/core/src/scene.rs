@@ -134,8 +134,9 @@ impl Scene {
     /// Derives the device regions below `top` and prepares the result for rendering.
     /// `lib` is the file as drawn; the scene holds its own version of the hierarchy.
     pub fn build(lib: &Library, tech: Tech, top: usize) -> Scene {
-        let (lib, notes) = derive(lib, &tech, top);
+        let (mut lib, mut notes) = derive(lib, &tech, top);
         let top = lib.tops[0];
+        notes.extend(crate::custom::evaluate(&mut lib, &tech, top));
         let lib = Arc::new(lib);
         let has = |id: &str| lib.layer_counts().keys().any(|k| tech.lookup(*k).is_some_and(|l| tech.layers[l].id == id));
         let doping = Doping::of(&tech, has("nimplant"), has("pimplant"));
