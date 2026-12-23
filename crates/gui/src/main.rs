@@ -39,6 +39,51 @@ const VIEW3: Color32 = Color32::from_rgb(96, 170, 255);
 /// program at the first one.
 static GPU_ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
 
+/// Notes when the memory is full. Rust then ends the program at once, without a panic.
+struct Memory;
+
+#[global_allocator]
+static MEMORY: Memory = Memory;
+
+impl Memory {
+    #[cold]
+    fn full(size: usize) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // Writing the report needs some memory itself, which may fail again.
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            report(&format!("Out of memory: no room for {size} more bytes\n{}", std::backtrace::Backtrace::force_capture()));
+        }
+    }
+}
+
+// SAFETY: everything is passed on to the system's allocator.
+unsafe impl std::alloc::GlobalAlloc for Memory {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() {
+            Memory::full(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if p.is_null() {
+            Memory::full(l.size());
+        }
+        p
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+        let p = unsafe { std::alloc::System.realloc(p, l, size) };
+        if p.is_null() {
+            Memory::full(size);
+        }
+        p
+    }
+}
+
 /// Where the reason for a crash is written.
 fn crash_file() -> PathBuf {
     std::env::temp_dir().join("lithoview-crash.txt")
@@ -141,6 +186,7 @@ fn main() -> eframe::Result {
                 translucent,
                 play,
                 map: None,
+                applying: None,
                 waiting: None,
                 masks_open: false,
             };
@@ -368,6 +414,7 @@ struct App {
     translucent: bool,
     play: Option<Play>,
     map: Option<Mapper>,
+    applying: Option<std::sync::mpsc::Receiver<anyhow::Result<Session>>>,
     /// Layer map or stack that was dropped before any layout.
     waiting: Option<OpenOpts>,
     masks_open: bool,
@@ -1154,12 +1201,40 @@ impl App {
         let (Some(m), Some(d)) = (&mut self.map, &mut self.doc) else {
             return;
         };
-        match m.show(ctx) {
+        match m.show(self.applying.is_some(), ctx) {
             Ask::Nothing => {}
-            Ask::Close => self.map = None,
+            Ask::Close => (self.map, self.applying) = (None, None),
             Ask::LoadMap => self.ask_map(ctx),
-            Ask::Apply(t) => match d.s.set_tech(*t) {
-                Ok(()) => {
+            Ask::Apply(t) => match d.s.with_tech(*t) {
+                Ok(work) => {
+                    let (tx, rx) = channel();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                        let _ = tx.send(r.unwrap_or_else(|_| Err(anyhow::anyhow!("the layers could not be applied"))));
+                        ctx.request_repaint();
+                    });
+                    self.applying = Some(rx);
+                }
+                Err(e) => self.error = Some(format!("{e:#}")),
+            },
+        }
+    }
+    /// Takes over the layers once the main views are ready for them.
+    fn poll_applied(&mut self) {
+        let Some(rx) = &self.applying else { return };
+        let r = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("the layers could not be applied")),
+            Ok(r) => r,
+        };
+        self.applying = None;
+        let Some(d) = &mut self.doc else { return };
+        match r {
+                // Another file or cell was opened, or the window closed, in the meantime.
+                Ok(s) if self.map.is_none() || s.top != d.s.top || !std::sync::Arc::ptr_eq(&s.lib, &d.s.lib) => {}
+                Ok(s) => {
+                    d.s = s;
                     for l in &d.s.scene.tech.layers {
                         if d.palette == "pdk" || l.formula.is_some() {
                             d.pdk_colors.insert(l.id.clone(), l.color.clone());
@@ -1172,7 +1247,6 @@ impl App {
                     self.refresh();
                 }
                 Err(e) => self.error = Some(format!("{e:#}")),
-            },
         }
     }
     fn ask_map(&mut self, ctx: &egui::Context) {
@@ -2172,7 +2246,7 @@ impl Play {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         // Scripts wait while a file is loading, and also run on the start screen.
-        if self.doc.is_some() || self.job.is_none() {
+        if self.applying.is_none() && (self.doc.is_some() || self.job.is_none()) {
             if let Some(p) = &mut self.play {
                 p.next(input);
                 ctx.request_repaint();
@@ -2183,6 +2257,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.gpu_errors();
         self.poll();
+        self.poll_applied();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
             self.dropped(dropped, &ctx);

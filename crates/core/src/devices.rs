@@ -25,8 +25,9 @@ use crate::scene::array_rect;
 use crate::tech::{Kind, Tech};
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// GDS layer number that carries derived shapes; the datatype is the [`Code`].
 pub const DERIVED: u16 = 65535;
@@ -123,6 +124,23 @@ const SMALL: f64 = 400.0;
 /// Limits that keep pathological layouts responsive.
 const MAX_SPLITS: usize = 4_000_000;
 const MAX_VARIANT_SHAPES: f64 = 2e7;
+/// Steps spent at most on working out the devices, about one per point looked at. Real layouts
+/// stay far below; a wrong layer in the place of poly or active can need billions of steps and
+/// all memory.
+const MAX_WORK: u64 = 400_000_000;
+
+/// How much may be spent on working out the devices before a simpler result has to do.
+#[derive(Clone, Copy)]
+pub struct Effort {
+    pub steps: u64,
+    pub seconds: f64,
+}
+/// For the main views. Even large real layouts take about a second.
+pub const FULL: Effort = Effort { steps: MAX_WORK, seconds: 6.0 };
+/// For previews.
+pub const QUICK: Effort = Effort { steps: MAX_WORK / 10, seconds: 1.5 };
+/// Mask shapes that may lie over one connected piece of active silicon.
+const MAX_PIECE: usize = 30_000;
 /// Up to this many mask shapes, n-wells are cut out of the p-well exactly.
 const MAX_WELLS: f64 = 100_000.0;
 
@@ -165,6 +183,11 @@ struct Derive<'a> {
     lib: &'a Library,
     info: Vec<Info>,
     splits: AtomicUsize,
+    work: AtomicU64,
+    stop: &'a AtomicBool,
+    max: Effort,
+    since: Instant,
+    late: AtomicBool,
 }
 
 /// Transforms a polygon and makes it counter-clockwise.
@@ -217,6 +240,16 @@ pub(crate) fn elements(r: &Ref, b: &Rect, q: &Rect, k: Block, f: &mut dyn FnMut(
         elements(r, b, q, h, f);
     }
 }
+/// The same until `f` returns false.
+pub(crate) fn elements_while(r: &Ref, b: &Rect, q: &Rect, k: Block, f: &mut dyn FnMut(u32, u32) -> bool) -> bool {
+    if !block_rect(r, b, k).overlaps(q) {
+        return true;
+    }
+    if k.1 - k.0 == 1 && k.3 - k.2 == 1 {
+        return f(k.0, k.2);
+    }
+    halves(k).into_iter().all(|h| elements_while(r, b, q, h, f))
+}
 
 /// Orders contours so that equal regions compare equal.
 fn canonical(mut v: Vec<Vec<Pt>>) -> Vec<Vec<Pt>> {
@@ -230,6 +263,24 @@ fn canonical(mut v: Vec<Vec<Pt>>) -> Vec<Vec<Pt>> {
 }
 
 impl Derive<'_> {
+    /// Counts steps. From the moment this returns false, the result will be thrown away.
+    fn spend(&self, n: usize) -> bool {
+        let n = n as u64;
+        let before = self.work.fetch_add(n, Relaxed);
+        // Looks at the clock now and then.
+        if before >> 14 != (before + n) >> 14 && self.since.elapsed().as_secs_f64() > self.max.seconds {
+            self.late.store(true, Relaxed);
+        }
+        before + n < self.max.steps && !self.late.load(Relaxed) && !self.stop.load(Relaxed)
+    }
+    /// Starts counting anew, for a simpler attempt.
+    fn restart(&mut self) {
+        (self.work, self.since, self.late) = (AtomicU64::new(0), Instant::now(), AtomicBool::new(false));
+    }
+    fn over(&self) -> bool {
+        !self.spend(0)
+    }
+
     fn poly(&self, c: usize, set: u16, i: u32) -> &[Pt] {
         self.lib.cells[c].sets[set as usize].poly(i as usize)
     }
@@ -240,13 +291,20 @@ impl Derive<'_> {
         let t = &self.info[c];
         let local = xf.inv().rect(q);
         let hit = (0..MASKS).filter(|&l| want >> l & 1 == 1 && t.mask[l].overlaps(&local)).fold(0, |m, l| m | 1 << l);
-        if hit == 0 {
+        if hit == 0 || !self.spend(1) {
             return;
         }
         t.tree.query(&local, |k, b| {
             let (l, s, i) = t.polys[k as usize];
             if hit >> l & 1 == 1 && b.overlaps(&local) {
-                out[l as usize].push(moved(self.poly(c, s, i), xf));
+                let p = self.poly(c, s, i);
+                // One list this long means a boolean that takes all memory.
+                if out[l as usize].len() >= 4 * MAX_PIECE {
+                    self.spend(MAX_WORK as usize);
+                }
+                if self.spend(p.len() + 10) {
+                    out[l as usize].push(moved(p, xf));
+                }
             }
         });
         t.insts.query(&local, |k, _| self.gather_ref(&self.lib.cells[c].refs[k as usize], xf, q, hit, out));
@@ -254,8 +312,9 @@ impl Derive<'_> {
     fn gather_ref(&self, r: &Ref, xf: &Xf, q: &Rect, want: usize, out: &mut Polys) {
         let ch = r.cell as usize;
         let all = self.info[ch].mask.iter().fold(Rect::EMPTY, |a, b| a.union(b));
-        elements(r, &all, &xf.inv().rect(q), whole(r), &mut |i, j| {
-            self.gather(ch, &xf.mul(&element(r, i as i64, j as i64)), q, want, out)
+        elements_while(r, &all, &xf.inv().rect(q), whole(r), &mut |i, j| {
+            self.gather(ch, &xf.mul(&element(r, i as i64, j as i64)), q, want, out);
+            self.spend(1)
         });
     }
 
@@ -300,7 +359,14 @@ impl Derive<'_> {
             out[l] = match &t.open {
                 Some(o) => {
                     let boxes = o[l].boxes();
+                    if !self.spend(v.len() * boxes.len()) {
+                        return Context::default();
+                    }
                     let hit = v.iter().map(|p| Rect::of_points(p)).any(|b| boxes.iter().any(|r| r.overlaps(&b)));
+                    // Cutting shapes is far more work than looking at them.
+                    if hit && !self.spend(300 + 30 * (o[l].corners() + v.iter().map(|p| p.len()).sum::<usize>())) {
+                        return Context::default();
+                    }
                     if hit { canonical(o[l].split(&v).0.rings()) } else { vec![] }
                 }
                 None => {
@@ -314,6 +380,9 @@ impl Derive<'_> {
                             Region::union([&frame[..]]).split(&[p]).0.simple()
                         }
                     };
+                    if !self.spend(100 + 10 * v.iter().map(|p| p.len()).sum::<usize>()) {
+                        return Context::default();
+                    }
                     canonical(v.into_iter().flat_map(clip).collect())
                 }
             };
@@ -332,7 +401,7 @@ impl Derive<'_> {
         let refs = &self.lib.cells[c].refs;
         let r = &refs[k];
         let child = &self.info[r.cell as usize];
-        if child.open_box.iter().all(|b| b.is_empty()) {
+        if child.open_box.iter().all(|b| b.is_empty()) || self.over() {
             return vec![(whole(r), Context::default())];
         }
         let t = &self.info[c];
@@ -406,6 +475,9 @@ impl Derive<'_> {
         let child = &self.info[r.cell as usize];
         let one = (block.1 - block.0) * (block.3 - block.2) == 1;
         let zones = child.open_box.map(|b| block_rect(r, &b, block));
+        if !self.spend(6 * near.len() + 1) {
+            return vec![(block, Context::default())];
+        }
         let mut mixed = false;
         let mut kept: Vec<Near> = Vec::new();
         let mut test = |l: usize, p: &Arc<Vec<Pt>>, kept: &mut Vec<Near>| match relate(p, &zones[l]) {
@@ -451,6 +523,9 @@ impl Derive<'_> {
             for (i, j, p) in steps {
                 let (x, y) = (block.0 as i64 + i, block.2 as i64 + j);
                 if x >= 0 && y >= 0 && x < r.cols as i64 && y < r.rows as i64 {
+                    if !self.spend(p.iter().map(|v| 15 * v.len()).sum()) {
+                        return vec![(block, Context::default())];
+                    }
                     (0..MASKS).for_each(|l| v[l].extend(p[l].iter().cloned()));
                 }
             }
@@ -500,15 +575,34 @@ impl Derive<'_> {
         let polys: Vec<Vec<Pt>> = cluster.iter().map(own).collect();
         let active = Region::union(polys.iter().map(|p| &p[..]));
         let mut m = Polys::default();
+        // Large shapes are found again for every rectangle.
+        let tidy = |m: &mut Polys| {
+            m.iter_mut().for_each(|v| {
+                v.sort_unstable();
+                v.dedup();
+            });
+            m.iter().map(|v| v.len()).sum::<usize>()
+        };
+        let mut kept = 0;
         for b in active.cover() {
             self.gather(c, &Xf::ID, &b, 15, &mut m);
+            // One boolean over too many shapes takes all memory.
+            if m.iter().map(|v| v.len()).sum::<usize>() > 2 * kept + 10_000 {
+                kept = tidy(&mut m);
+                if kept > MAX_PIECE {
+                    self.spend(MAX_WORK as usize);
+                }
+            }
+            if !self.spend(ctx.0.iter().map(|v| v.len()).sum()) {
+                return vec![];
+            }
             for l in 0..MASKS {
                 m[l].extend(ctx.0[l].iter().filter(|p| Rect::of_points(p).overlaps(&b)).cloned());
             }
         }
-        for v in &mut m {
-            v.sort_unstable();
-            v.dedup();
+        tidy(&mut m);
+        if !self.spend(300 + 30 * polys.iter().chain(m.iter().flatten()).map(|p| p.len()).sum::<usize>()) {
+            return vec![];
         }
         let mut out: Vec<(Code, Vec<Vec<Pt>>)> = Vec::new();
         let (gate, rest) = active.split(&m[POLY]);
@@ -540,6 +634,9 @@ impl Derive<'_> {
         // Contacts stop on poly wherever poly lies below their centre.
         if !t.contacts.is_empty() && (!t.mask[POLY].is_empty() || !ctx.0[POLY].is_empty()) {
             let test = |&(s, i): &(u16, u32)| {
+                if !self.spend(ctx.0[POLY].len() / 16) {
+                    return false;
+                }
                 let (x, y) = Rect::of_points(self.poly(c, s, i)).center();
                 let (x, y) = (x + 1e-3, y + 1e-3);
                 let mut v = Polys::default();
@@ -562,11 +659,24 @@ impl Derive<'_> {
         sets.extend(derived.into_iter().filter(|s| !s.is_empty()).map(Arc::new));
         sets
     }
+
+    /// The shapes of a cell where the devices were too much work: active silicon as drawn.
+    fn plain(&self, c: usize, default: Doping) -> Vec<Arc<PolySet>> {
+        let mut sets = self.lib.cells[c].sets.clone();
+        let mut s = PolySet { key: classify(false, false, false, false, default).key(), ..Default::default() };
+        self.info[c].active.iter().for_each(|&(k, i)| s.push(&moved(self.poly(c, k, i), &Xf::ID)));
+        if !s.is_empty() {
+            sets.push(Arc::new(s));
+        }
+        sets
+    }
 }
 
 /// Rewrites the hierarchy below `top` with device regions on layer [`DERIVED`].
-/// The second value lists anything the user should know.
-pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) {
+/// The second value lists anything the user should know. After `stop` is set, the result is
+/// incomplete. `frame` is the area of the p-well background, where that is not the extent of
+/// the shapes. `max` limits the effort, see [`FULL`].
+pub fn derive(lib: &Library, tech: &Tech, top: usize, stop: &AtomicBool, max: Effort, frame: Option<Rect>) -> (Library, Vec<String>) {
     let role = |k: LayerKey| -> Option<usize> {
         let l = &tech.layers[tech.lookup(k)?];
         match (l.kind, l.id.as_str()) {
@@ -630,7 +740,7 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
             t
         })
         .collect();
-    let mut d = Derive { lib, info, splits: AtomicUsize::new(0) };
+    let mut d = Derive { lib, info, splits: AtomicUsize::new(0), work: AtomicU64::new(0), stop, max, since: Instant::now(), late: AtomicBool::new(false) };
     for &c in &up {
         let mut boxes = Vec::new();
         let t = &d.info[c];
@@ -690,6 +800,9 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
                     hit.then(|| d.place(c, k, v))
                 })
                 .collect();
+            if !d.spend(cell.refs.len()) {
+                break;
+            }
             let mut list = Vec::with_capacity(cell.refs.len());
             for (k, r) in cell.refs.iter().enumerate() {
                 let ch = r.cell as usize;
@@ -718,6 +831,14 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
         variants[c] = if c == top { vec![Context::default()] } else { own.into_iter().map(|x| x.0).collect() };
     }
 
+    // Too much to work out how the cells affect each other: treat each on its own.
+    let mut alone = d.over();
+    if alone {
+        variants = (0..cells_n).map(|c| if reach[c] { vec![Context::default()] } else { vec![] }).collect();
+        refs = (0..cells_n).map(|c| vec![lib.cells[c].refs.iter().map(|r| (r.clone(), 0)).collect()]).collect();
+        d.restart();
+    }
+
     let mut first = vec![0u32; cells_n];
     let mut todo: Vec<(usize, usize)> = Vec::new();
     for &c in &up {
@@ -726,20 +847,28 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
     }
     let clusters: Vec<Vec<Vec<u32>>> =
         (0..cells_n).into_par_iter().map(|c| if reach[c] { d.clusters(c) } else { vec![] }).collect();
-    let mut cells: Vec<Cell> = todo
-        .par_iter()
+    let make = |plain: bool| -> Vec<Cell> {
+        todo.par_iter()
         .map(|&(c, v)| Cell {
             name: lib.cells[c].name.clone(),
-            sets: d.shapes(c, &clusters[c], &variants[c][v], default),
+            sets: if plain { d.plain(c, default) } else { d.shapes(c, &clusters[c], &variants[c][v], default) },
             refs: refs[c][v].iter().map(|(r, id)| Ref { cell: first[r.cell as usize] + id, ..r.clone() }).collect(),
             labels: lib.cells[c].labels.clone(),
         })
-        .collect();
+        .collect()
+    };
+    let mut cells = make(false);
+    let raw = d.over();
+    if raw {
+        cells = make(true);
+        alone = false;
+    }
+    d.restart();
 
     let top_new = first[top] as usize;
     // The p-well is everything the n-well mask leaves open.
-    if d.info[top].n_recv + d.info[top].n_mask > 0.0 {
-        let b = extents(lib, |k| tech.lookup(k).is_some_and(|l| tech.layers[l].kind != Kind::Marker))[top];
+    if frame.is_some() || d.info[top].n_recv + d.info[top].n_mask > 0.0 {
+        let b = frame.unwrap_or_else(|| extents(lib, |k| tech.lookup(k).is_some_and(|l| tech.layers[l].kind != Kind::Marker))[top]);
         let (x0, y0, x1, y1) = (b.x0 as i32, b.y0 as i32, b.x1 as i32, b.y1 as i32);
         let mut s = PolySet { key: PWell.key(), ..Default::default() };
         let frame = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
@@ -756,6 +885,11 @@ pub fn derive(lib: &Library, tech: &Tech, top: usize) -> (Library, Vec<String>) 
     let mut notes = Vec::new();
     if dropped || d.splits.load(Relaxed) > MAX_SPLITS {
         notes.push("device masks overlap across too many different cells; regions near some cell borders are approximate".into());
+    }
+    if raw {
+        notes.push("Transistors are not shown: with this choice of layers, too many shapes overlap the active silicon.".into());
+    } else if alone {
+        notes.push("Masks overlap across too many cells: transistors that are made of shapes in different cells are not shown.".into());
     }
     let mut by_name = HashMap::new();
     for (i, c) in cells.iter().enumerate() {

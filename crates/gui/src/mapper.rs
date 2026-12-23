@@ -3,19 +3,21 @@
 
 use crate::{count, paint_section, rgb, BG, CUT};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
+use litho_core::crop::Cropper;
+use litho_core::devices::QUICK;
 use litho_core::custom::{Formula, Place, Side, OPS, SILICON};
 use litho_core::gds::{LayerKey, Library};
-use litho_core::geom::{Pt, Rect, Xf};
+use litho_core::geom::Rect;
 use litho_core::identify::{disagrees, key_name, Evidence, Guess, Sure};
 use litho_core::image::{length_label, mix, nice};
-use litho_core::mesh::Triangulator;
 use litho_core::palette::{distinct, hex, swatches};
 use litho_core::scene::Scene;
 use litho_core::section::{self, Section};
 use litho_core::session::{Origin, Session};
-use litho_core::tech::{parse_color, Kind, Layer, MapEntry, Tech};
+use litho_core::tech::{parse_color, parse_key, Kind, Layer, MapEntry, Tech};
 use litho_core::cpu2d;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
@@ -68,6 +70,10 @@ pub enum Ask {
 /// Finished preview. The scene is kept to draw other places without building it again.
 struct Shown {
     scene: Arc<Scene>,
+    /// The part of the layout that the scene holds.
+    window: Rect,
+    /// Heights shown in the cut, um.
+    z: (f64, f64),
     built: String,
     layer: Option<usize>,
     /// Whether the selected layer has any shapes.
@@ -101,9 +107,19 @@ pub struct Mapper {
     center: Option<(f64, f64)>,
     width: f64,
     asked: String,
-    job: Option<Receiver<Result<Shown, String>>>,
+    crop: Option<Arc<Cropper>>,
+    job: Option<Receiver<Result<Option<Shown>, String>>>,
+    /// Ends the running job, and what that job works on.
+    stop: Arc<AtomicBool>,
+    doing: String,
     shown: Option<(Shown, egui::TextureHandle)>,
     error: Option<String>,
+}
+
+impl Drop for Mapper {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
 }
 
 impl Mapper {
@@ -162,7 +178,10 @@ impl Mapper {
             center: None,
             width: 8.0 / s.lib.dbu_um,
             asked: String::new(),
+            crop: None,
             job: None,
+            stop: Default::default(),
+            doing: String::new(),
             shown: None,
             error: None,
         };
@@ -327,7 +346,8 @@ impl Mapper {
     }
 
     /// Shows the window and returns what to do next.
-    pub fn show(&mut self, ctx: &egui::Context) -> Ask {
+    /// `applying`: the main views are being made anew.
+    pub fn show(&mut self, applying: bool, ctx: &egui::Context) -> Ask {
         let tech = self.candidate();
         let screen = ctx.content_rect().size();
         let size = Vec2::new((screen.x - 60.0).min(1240.0), (screen.y - 90.0).min(800.0));
@@ -339,13 +359,17 @@ impl Mapper {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let b = egui::Button::new(egui::RichText::new("Apply").strong()).min_size(Vec2::new(90.0, 26.0));
-                    if ui.add_enabled(tech.is_ok(), b).clicked() {
+                    if ui.add_enabled(tech.is_ok() && !applying, b).clicked() {
                         if let Ok(t) = &tech {
                             ask = Ask::Apply(Box::new(t.clone()));
                         }
                     }
                     if ui.add(egui::Button::new("Cancel").min_size(Vec2::new(70.0, 26.0))).clicked() {
                         ask = Ask::Close;
+                    }
+                    if applying {
+                        ui.spinner();
+                        ui.weak("Applying to the whole cell…");
                     }
                     if let Some(e) = tech.as_ref().err().map(|e| format!("{e:#}")).or(self.error.clone()) {
                         ui.colored_label(POOR, e);
@@ -681,6 +705,7 @@ impl Mapper {
     /// The selected layer in the top view and in a cut, with its other possible meanings.
     fn preview(&mut self, ui: &mut egui::Ui, tech: Option<&Tech>) {
         self.poll(ui.ctx());
+        let whole = self.cropper().extent();
         let t = tech.unwrap_or(&self.base).clone();
         let row = match &self.sel {
             Some(Sel::Gds(k)) => self.rows.iter().position(|r| r.key == *k),
@@ -699,12 +724,28 @@ impl Mapper {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Whole cell").clicked() {
-                    if let Some((s, _)) = &self.shown {
-                        let e = s.scene.extent();
-                        self.center = Some(e.center());
-                        self.width = e.w().max(e.h()) * 1.05;
-                    }
+                    let e = whole;
+                    self.center = Some(e.center());
+                    self.width = e.w().max(e.h()) * 1.05;
                 }
+                // How much of the layout is shown, and has to be worked out.
+                let dbu = self.lib.dbu_um;
+                let max = whole.w().max(whole.h()).max(1.0 / dbu) * 2.0 * dbu;
+                ui.menu_button(format!("{} wide", length_label(sig(self.width * dbu))), |ui| {
+                    ui.weak("Only this area is processed,\nso a small one is fast");
+                    for um in [2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0] {
+                        if um < max && ui.button(length_label(um)).clicked() {
+                            self.width = um / dbu;
+                            ui.close();
+                        }
+                    }
+                    let mut um = self.width * dbu;
+                    if ui.add(egui::DragValue::new(&mut um).range(0.2..=max).speed(self.width * dbu * 0.02).max_decimals(2).suffix(" µm")).changed() {
+                        self.width = um / dbu;
+                    }
+                })
+                .response
+                .on_hover_text("Size of the previewed area. The wheel over the picture changes it, too");
                 if ui.add_enabled(places.len() > 1, egui::Button::new("Next place").small()).on_hover_text("Another place where this layer has shapes").clicked() {
                     self.place = (self.place + 1) % places.len();
                     self.center = Some(places[self.place]);
@@ -739,14 +780,16 @@ impl Mapper {
             let q = rect.left_bottom() + Vec2::new(10.0, -10.0);
             p.line_segment([q, q + Vec2::new(l, 0.0)], Stroke::new(2.0, Color32::WHITE));
             p.text(q + Vec2::new(l + 6.0, 0.0), Align2::LEFT_CENTER, length_label(um), FontId::proportional(11.0), Color32::WHITE);
-            if !s.any && self.job.is_none() && self.sel.is_some() {
+            if !s.any && self.job.is_none() && s.layer.is_some() {
                 p.text(rect.center_top() + Vec2::new(0.0, 14.0), Align2::CENTER_TOP, "No shapes in this cell", FontId::proportional(13.0), POOR);
+            }
+            if let Some(n) = s.scene.notes.iter().find(|n| n.contains("ransistors")) {
+                p.text(rect.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, format!("{n} Zoom in to see them."), FontId::proportional(11.0), FAIR);
             }
             // The cut, in the colours of the stack.
             let q = ui.painter_at(cut);
             let sc = &s.scene;
-            let z = sc.z_range(sc.visible_mask(false));
-            let z = (z.0, z.1 + (z.1 - z.0) * 0.05);
+            let z = (s.z.0, s.z.1 + (s.z.1 - s.z.0) * 0.05);
             let solo = s.layer.filter(|&l| !sc.tech.layers[l].kind.flat());
             paint_section(&q, cut, sc, &s.section, z, |l| {
                 let c = sc.rgb3(l);
@@ -764,7 +807,7 @@ impl Mapper {
             if let Some(m) = resp.hover_pos() {
                 let z = ui.input(|i| i.smooth_scroll_delta().y as f64 * 0.004 + (i.zoom_delta() as f64).ln());
                 if z != 0.0 {
-                    let e = s.scene.extent();
+                    let e = whole;
                     let w = (self.width * (-z).exp()).clamp(0.2 / dbu, e.w().max(e.h()).max(1.0 / dbu) * 2.0);
                     // The point under the pointer stays where it is.
                     let (dx, dy) = ((m.x - rect.center().x) as f64, (rect.center().y - m.y) as f64);
@@ -804,7 +847,8 @@ impl Mapper {
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.job else { return };
         match rx.try_recv() {
-            Ok(Ok(s)) => {
+            Ok(Ok(None)) => (self.asked, self.job) = (String::new(), None),
+            Ok(Ok(Some(s))) => {
                 self.center.get_or_insert(s.region.center());
                 let tex = ctx.load_texture("mapper", s.image.clone(), egui::TextureOptions::LINEAR);
                 (self.shown, self.job, self.error) = (Some((s, tex)), None, None);
@@ -813,6 +857,11 @@ impl Mapper {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(_) => (self.error, self.job) = (Some("the preview stopped unexpectedly".into()), None),
         }
+    }
+
+    /// Finds the shapes in a window; made once.
+    fn cropper(&mut self) -> Arc<Cropper> {
+        self.crop.get_or_insert_with(|| Arc::new(Cropper::new(self.lib.clone(), self.top))).clone()
     }
 
     pub fn busy(&self) -> bool {
@@ -824,7 +873,7 @@ impl Mapper {
         let mut t = t.clone();
         t.add_markers(&self.lib, false, &self.names);
         let px = (rect.width().round() as usize, rect.height().round() as usize);
-        if self.job.is_some() || px.0 < 16 || px.1 < 16 {
+        if px.0 < 16 || px.1 < 16 {
             return;
         }
         let layer = match &self.sel {
@@ -836,15 +885,24 @@ impl Mapper {
         let built = t.layers.iter().map(|l| format!("{} {:?} {} {}", l.id, l.kind, l.gds.join(","), l.formula.as_ref().map(|f| f.to_string()).unwrap_or_default())).collect::<Vec<_>>().join(";");
         let style = t.layers.iter().map(|l| format!("{}{}{:?}{}", l.color, l.thickness, l.place, l.opacity)).collect::<String>();
         let asked = format!("{built}{style}{:?}{:?}{}{px:?}", layer, self.center, self.width);
+        let doing = format!("{built}{layer:?}");
+        if self.job.is_some() {
+            // Another choice makes the running work useless.
+            if doing != self.doing {
+                self.stop.store(true, Relaxed);
+            }
+            return;
+        }
         if asked == self.asked {
             return;
         }
-        self.asked = asked;
+        (self.asked, self.doing, self.stop) = (asked, doing, Default::default());
         let (tx, rx) = channel();
-        let old = self.shown.as_ref().filter(|s| s.0.built == built).map(|s| s.0.scene.clone());
-        let (lib, top, center, width, ctx) = (self.lib.clone(), self.top, self.center, self.width, ctx.clone());
+        let old = self.shown.as_ref().filter(|s| s.0.built == built).map(|s| (s.0.scene.clone(), s.0.window, s.0.places.clone(), s.0.layer));
+        let (crop, ctx) = (self.cropper(), ctx.clone());
+        let job = Job { crop, tech: t, built, old, layer, center: self.center, width: self.width, px, stop: self.stop.clone() };
         std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(&lib, top, t, built, old, layer, center, width, px)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.draw()));
             let _ = tx.send(r.map_err(|_| "the preview could not be drawn".to_string()));
             ctx.request_repaint();
         });
@@ -852,73 +910,122 @@ impl Mapper {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw(lib: &Library, top: usize, t: Tech, built: String, old: Option<Arc<Scene>>, layer: Option<usize>, center: Option<(f64, f64)>, width: f64, px: (usize, usize)) -> Shown {
-    let scene = match old {
-        Some(s) => {
-            let mut s = (*s).clone();
-            s.tech = t;
-            s.restack();
-            s
+/// What to draw.
+struct Job {
+    crop: Arc<Cropper>,
+    tech: Tech,
+    built: String,
+    /// The last preview, if its shapes still hold.
+    old: Option<(Arc<Scene>, Rect, Vec<(f64, f64)>, Option<usize>)>,
+    layer: Option<usize>,
+    center: Option<(f64, f64)>,
+    width: f64,
+    px: (usize, usize),
+    stop: Arc<AtomicBool>,
+}
+
+/// Points in a window that is cut out. Wider views use the whole layout.
+const WINDOW: usize = 600_000;
+
+impl Job {
+    /// The part of the layout around `r`, as a scene, and where it is valid.
+    fn scene(&self, r: &Rect) -> Option<(Scene, Rect)> {
+        let want = |k: LayerKey| self.tech.lookup(k).is_some();
+        // With some space around it, so that small moves need no new scene.
+        for m in [1.0, 0.1] {
+            let w = Rect::new(r.x0 - m * r.w(), r.y0 - m * r.h(), r.x1 + m * r.w(), r.y1 + m * r.h());
+            if let Some(lib) = self.crop.cut(&w, &want, WINDOW) {
+                return Some((self.crop.build(&lib, &self.tech, &w, &self.stop, QUICK)?, w));
+            }
         }
-        None => Scene::build(lib, t, top),
-    };
-    let solid = layer.and_then(|l| scene.solids.iter().position(|s| s.layer == l));
-    let any = solid.is_some_and(|s| scene.top_cell().mask >> s & 1 == 1);
-    let places = solid.filter(|_| any).map(|s| spots(&scene, scene.top, s, 12)).unwrap_or_default();
-    let c = center.or(places.first().copied()).unwrap_or(scene.extent().center());
-    let h = width * px.1 as f64 / px.0 as f64;
-    let region = Rect::new(c.0 - width / 2.0, c.1 - h / 2.0, c.0 + width / 2.0, c.1 + h / 2.0);
-    // Everything faint, then the selected layer over it.
-    let bit = solid.map_or(0, |s| 1u64 << s);
-    let o = cpu2d::Opts2d { width: px.0, height: px.1, region: Some(region), background: BG, mask: scene.visible_mask(true) & !bit, min_px: 1.0, decorations: false, pins: false };
-    let mut img = cpu2d::render(&scene, &o);
-    if let (Some(l), true) = (layer, any) {
-        let view = cpu2d::frame(&region, px.0, px.1, 0.0);
-        let cov = cpu2d::coverage(&scene, &view, px.0, px.1, bit, 1.0);
-        let c = scene.tech.rgb(l);
-        for (p, a) in img.px.iter_mut().zip(cov) {
-            *p = mix(mix(BG, *p, 0.45), c, a.clamp(0.0, 1.0) * 0.92);
-        }
+        let all = 1e12;
+        Some((Scene::build_until(&self.crop.lib, self.tech.clone(), self.crop.top, &self.stop, QUICK, None)?, Rect::new(-all, -all, all, all)))
     }
-    let (a, b) = ((region.x0, c.1), (region.x1, c.1));
-    let section = section::cut(&scene, a, b, scene.visible_mask(false), Some(px.0 as f64 / width));
-    let image = egui::ColorImage::from_rgb(px_size(px), &img.px.iter().flatten().copied().collect::<Vec<u8>>());
-    Shown { scene: Arc::new(scene), built, layer, any, region, image, section, places }
+
+    /// `None` after `stop` was set.
+    fn draw(self) -> Option<Shown> {
+        let (px, layer, t) = (self.px, self.layer, &self.tech);
+        let h = self.width * px.1 as f64 / px.0 as f64;
+        let around = |c: (f64, f64)| Rect::new(c.0 - self.width / 2.0, c.1 - h / 2.0, c.0 + self.width / 2.0, c.1 + h / 2.0);
+        let has = |sc: &Scene| layer.is_some_and(|l| sc.solids.iter().enumerate().any(|(i, s)| s.layer == l && sc.top_cell().mask >> i & 1 == 1));
+        let keys = |l: &Layer| l.gds.iter().filter_map(|g| parse_key(g)).collect::<Vec<LayerKey>>();
+        let mut made = None;
+        let places = match (&self.old, layer) {
+            (Some(o), l) if o.3 == l => o.2.clone(),
+            (_, None) => vec![],
+            (_, Some(l)) => match &t.layers[l].formula {
+                None => self.crop.places(&keys(&t.layers[l]), 12),
+                // Where the formula leaves something shows only when it is worked out.
+                Some(f) => {
+                    let of = |id: &String| t.index(id).map_or(parse_key(id).into_iter().collect(), |i| keys(&t.layers[i]));
+                    let mut k: Vec<LayerKey> = f.operands().flat_map(of).collect();
+                    if k.is_empty() {
+                        k = t.layers.iter().filter(|l| matches!(l.kind, Kind::Active | Kind::Poly)).flat_map(keys).collect();
+                    }
+                    let mut v = vec![];
+                    for c in self.crop.places(&k, 12) {
+                        let s = self.scene(&around(c))?;
+                        if has(&s.0) {
+                            v.push(c);
+                            made.get_or_insert(s);
+                        }
+                    }
+                    v
+                }
+            },
+        };
+        let region = around(self.center.or(places.first().copied()).unwrap_or(self.crop.extent().center()));
+        let holds = |w: &Rect| w.x0 <= region.x0 && w.y0 <= region.y0 && w.x1 >= region.x1 && w.y1 >= region.y1;
+        let (scene, window) = match (made.filter(|m| holds(&m.1)), &self.old) {
+            (Some(m), _) => m,
+            (None, Some(o)) if holds(&o.1) => {
+                let mut s = (*o.0).clone();
+                let bare = s.tech.bare_active.take();
+                s.tech = Tech { bare_active: bare, ..t.clone() };
+                s.restack();
+                (s, o.1)
+            }
+            _ => self.scene(&region)?,
+        };
+        let any = !places.is_empty() || has(&scene);
+        let solid = layer.and_then(|l| scene.solids.iter().position(|s| s.layer == l));
+        // Everything faint, then the selected layer over it.
+        let bit = solid.map_or(0, |s| 1u64 << s);
+        let o = cpu2d::Opts2d { width: px.0, height: px.1, region: Some(region), background: BG, mask: scene.visible_mask(true) & !bit, min_px: 1.0, decorations: false, pins: false };
+        let mut img = cpu2d::render(&scene, &o);
+        if let (Some(l), true) = (layer, bit != 0) {
+            let view = cpu2d::frame(&region, px.0, px.1, 0.0);
+            let cov = cpu2d::coverage(&scene, &view, px.0, px.1, bit, 1.0);
+            let c = scene.tech.rgb(l);
+            for (p, a) in img.px.iter_mut().zip(cov) {
+                *p = mix(mix(BG, *p, 0.45), c, a.clamp(0.0, 1.0) * 0.92);
+            }
+        }
+        let y = region.center().1;
+        let mask = scene.visible_mask(false);
+        let section = section::cut(&scene, (region.x0, y), (region.x1, y), mask, Some(px.0 as f64 / self.width));
+        // Heights of the whole stack, so that the scale stays when the view moves.
+        let used = self.crop.lib.layer_counts();
+        let mut z = (-scene.tech.sti(), 0.1f64);
+        for (_, s) in scene.solids.iter().enumerate().filter(|(i, s)| mask >> i & 1 == 1 && s.z1 > s.z0) {
+            let l = &scene.tech.layers[s.layer];
+            if l.formula.is_some() || keys(l).iter().any(|k| used.contains_key(k)) {
+                z = (z.0.min(s.z0), z.1.max(s.z1));
+            }
+        }
+        z.0 -= scene.tech.substrate;
+        let image = egui::ColorImage::from_rgb(px_size(px), &img.px.iter().flatten().copied().collect::<Vec<u8>>());
+        Some(Shown { scene: Arc::new(scene), window, z, built: self.built, layer, any, region, image, section, places })
+    }
 }
 fn px_size(px: (usize, usize)) -> [usize; 2] {
     [px.0, px.1]
 }
 
-/// Points inside shapes of one solid, from different parts of a cell.
-fn spots(sc: &Scene, cell: usize, solid: usize, max: usize) -> Vec<(f64, f64)> {
-    let c = &sc.cells[cell];
-    let mut out = vec![];
-    let mut tri = Triangulator::default();
-    for part in c.chunks.iter().filter_map(|h| h.parts.iter().find(|p| p.cov.solid as usize == solid && p.end > p.start)) {
-        let mut ring: Vec<Pt> = sc.poly(cell, part.start as usize).to_vec();
-        if litho_core::geom::signed_area2(&ring) < 0.0 {
-            ring.reverse();
-        }
-        let (pts, idx) = tri.run(&ring);
-        if idx.len() >= 3 {
-            let mid = |k: usize| idx[..3].iter().map(|&i| pts[i as usize][k] as f64).sum::<f64>() / 3.0;
-            out.push((mid(0), mid(1)));
-        }
-        if out.len() >= max.div_ceil(2) {
-            break;
-        }
-    }
-    let with: Vec<_> = c.insts.iter().filter(|i| sc.cells[i.cell as usize].mask >> solid & 1 == 1).collect();
-    let step = (with.len() / max).max(1);
-    for i in with.iter().step_by(step) {
-        if out.len() >= max {
-            break;
-        }
-        let xf: &Xf = &i.xf;
-        out.extend(spots(sc, i.cell as usize, solid, 1).into_iter().map(|p| xf.apply(p.0, p.1)));
-    }
-    out
+/// Two significant digits.
+fn sig(v: f64) -> f64 {
+    let k = 10f64.powf(v.max(1e-9).log10().floor() - 1.0);
+    (v / k).round() * k
 }
 
 /// A readable name for a generic id that no stack at hand has.
@@ -1038,6 +1145,30 @@ mod tests {
         m.set(top, Some("met1".into()));
         m.set(met1, Some("met1".into()));
         assert_eq!((m.twins(&m.rows[met1]), m.twins(&m.rows[top])), (vec!["72/20".to_string()], vec!["68/20".to_string()]));
+    }
+
+    /// The preview handles the shapes around the viewed area only, whatever is chosen.
+    #[test]
+    fn previews_are_small() {
+        let mut m = mapper();
+        let crop = m.cropper();
+        let total: f64 = Scene::build(&m.lib, m.base.clone(), m.top).top_cell().flat;
+        for i in 0..m.rows.len() {
+            for id in ["active", "poly", "met1"] {
+                let was = m.rows[i].id.replace(id.into());
+                let Ok(tech) = m.candidate() else { panic!("{id}") };
+                m.rows[i].id = was;
+                let layer = tech.lookup(m.rows[i].key);
+                let job = Job { crop: crop.clone(), tech, built: String::new(), old: None, layer, center: None, width: m.width, px: (300, 200), stop: Default::default() };
+                let s = job.draw().unwrap();
+                assert!(s.any && !s.places.is_empty(), "{}", key_name(m.rows[i].key));
+                assert!(s.scene.top_cell().flat < total / 20.0);
+                assert!(s.image.pixels().iter().any(|p| *p != s.image.pixels()[0]));
+            }
+        }
+        // A stopped job returns nothing.
+        let job = Job { crop, tech: m.base.clone(), built: String::new(), old: None, layer: None, center: None, width: m.width, px: (300, 200), stop: Arc::new(AtomicBool::new(true)) };
+        assert!(job.draw().is_none());
     }
 
     #[test]

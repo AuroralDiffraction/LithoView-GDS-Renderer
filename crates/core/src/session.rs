@@ -170,11 +170,20 @@ impl Session {
 
     /// Rebuilds the scene after the layer mapping or the process changed.
     pub fn set_tech(&mut self, tech: Tech) -> Result<()> {
-        tech.validate()?;
-        let guess_top = self.guess_top;
-        *self = Session::assemble(self.path.clone(), self.lib.clone(), tech, self.top, std::mem::take(&mut self.names), (self.guesses.clone(), self.evidence.clone()), Origin::Given, vec![]);
-        self.guess_top = guess_top;
+        *self = self.with_tech(tech)?()?;
         Ok(())
+    }
+
+    /// The work of [`Session::set_tech`], to be done on another thread.
+    pub fn with_tech(&self, tech: Tech) -> Result<impl FnOnce() -> Result<Session> + Send + 'static> {
+        tech.validate()?;
+        let (path, lib, top, names, guess_top) = (self.path.clone(), self.lib.clone(), self.top, self.names.clone(), self.guess_top);
+        let guesses = (self.guesses.clone(), self.evidence.clone());
+        Ok(move || {
+            let mut s = Session::assemble(path, lib, tech, top, names, guesses, Origin::Given, vec![]);
+            s.guess_top = guess_top;
+            Ok(s)
+        })
     }
 
     /// Takes over layers that were added to another stack, as far as this one has the layers

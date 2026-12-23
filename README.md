@@ -212,6 +212,8 @@ Layers without a place in the stack are drawn in the top view only.
 
 The left side lists every GDS layer and what it stands for. The right side shows the selected layer over the faint rest of the layout, a cut along the yellow line, and what else the layer could be. Everything updates as you change it; the main views follow when you press *Apply*. Drag and wheel move around in the preview, and *Next place* jumps to other shapes of the layer.
 
+Only the previewed area is processed, so choosing layers is quick and takes little memory even in a large layout. Set its size with the button above the picture (such as *3 µm wide*; it starts at a size that suits the layer) or with the wheel. Areas with very many shapes, and wrong choices that would take too long to work out, are shown without the transistors, and a note says so.
+
 - **Unknown layer numbers.** Layers are identified from their shapes and marked *sure*, *likely* or *unsure*.
 - **With a layer map.** Names decide. A layer whose shapes clearly say something else is marked, and so is one that the map leaves out.
 - **Built-in process.** The numbers decide, unless the shapes contradict them, as when another process uses the same numbers.

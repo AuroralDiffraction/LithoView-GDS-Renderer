@@ -44,6 +44,10 @@ impl Region {
     pub fn bbox(&self) -> Rect {
         self.0.iter().fold(Rect::EMPTY, |r, s| r.union(&bounds(&s[0])))
     }
+    /// Corners of all contours.
+    pub fn corners(&self) -> usize {
+        self.0.iter().flatten().map(|c| c.len()).sum()
+    }
     /// Bounding box of each connected shape.
     pub fn boxes(&self) -> Vec<Rect> {
         self.0.iter().map(|s| bounds(&s[0])).collect()
