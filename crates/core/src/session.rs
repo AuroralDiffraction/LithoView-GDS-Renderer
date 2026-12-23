@@ -6,7 +6,7 @@ use crate::gds::{LayerKey, Library};
 use crate::geom::{Rect, Xf};
 use crate::scene::Scene;
 use crate::devices::extents;
-use crate::identify::{contradicts, disagrees, identify, key_name, stack, Guess};
+use crate::identify::{contradicts, disagrees, key_name, stack, Evidence, Guess};
 use crate::tech::{parse_layermap, Kind, MapEntry, Part, Tech};
 use crate::walk::{walk, Sink};
 use anyhow::{bail, Context, Result};
@@ -52,6 +52,8 @@ pub struct Session {
     pub names: Vec<MapEntry>,
     /// What every layer looks like, going by its shapes.
     pub guesses: Arc<Vec<Guess>>,
+    /// What they were made from, to guess again when the user has set some layers.
+    pub evidence: Arc<Evidence>,
     /// The cell they were made for.
     pub guess_top: usize,
     pub origin: Origin,
@@ -72,7 +74,8 @@ impl Session {
         let mut notes = lib.warnings.clone();
         let mut names = Vec::new();
         let top = lib.top(o.cell.as_deref())?;
-        let guesses = identify(&lib, top);
+        let evidence = Evidence::gather(&lib, top);
+        let guesses = evidence.guess(&Default::default());
         let (mut tech, origin) = match (&o.tech, &o.layermap) {
             (Some(t), None) => (Tech::load(t)?, Origin::Given),
             (t, Some(m)) => {
@@ -145,11 +148,11 @@ impl Session {
             let (n, v) = t.split_once('=').with_context(|| format!("expected layer=micrometres, got {t}"))?;
             tech.set_thickness(n.trim(), v.trim().parse().with_context(|| format!("bad thickness in {t}"))?)?;
         }
-        Ok(Session::assemble(path, Arc::new(lib), tech, top, names, Arc::new(guesses), origin, notes))
+        Ok(Session::assemble(path, Arc::new(lib), tech, top, names, (Arc::new(guesses), Arc::new(evidence)), origin, notes))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn assemble(path: PathBuf, lib: Arc<Library>, mut tech: Tech, top: usize, names: Vec<MapEntry>, guesses: Arc<Vec<Guess>>, origin: Origin, mut notes: Vec<String>) -> Session {
+    fn assemble(path: PathBuf, lib: Arc<Library>, mut tech: Tech, top: usize, names: Vec<MapEntry>, (guesses, evidence): (Arc<Vec<Guess>>, Arc<Evidence>), origin: Origin, mut notes: Vec<String>) -> Session {
         tech.layers.retain(|l| !(l.kind == Kind::Marker && l.id.starts_with("gds_")));
         let counts = lib.layer_counts();
         let total: usize = counts.values().sum();
@@ -162,14 +165,14 @@ impl Session {
         let scene = Scene::build(&lib, tech, top);
         notes.extend(scene.notes.iter().cloned());
         let sizes = extents(&lib, |_| true);
-        Session { path, scene, lib, top, names, guesses, guess_top: top, origin, sizes, recognised, notes }
+        Session { path, scene, lib, top, names, guesses, evidence, guess_top: top, origin, sizes, recognised, notes }
     }
 
     /// Rebuilds the scene after the layer mapping or the process changed.
     pub fn set_tech(&mut self, tech: Tech) -> Result<()> {
         tech.validate()?;
         let guess_top = self.guess_top;
-        *self = Session::assemble(self.path.clone(), self.lib.clone(), tech, self.top, std::mem::take(&mut self.names), self.guesses.clone(), Origin::Given, vec![]);
+        *self = Session::assemble(self.path.clone(), self.lib.clone(), tech, self.top, std::mem::take(&mut self.names), (self.guesses.clone(), self.evidence.clone()), Origin::Given, vec![]);
         self.guess_top = guess_top;
         Ok(())
     }

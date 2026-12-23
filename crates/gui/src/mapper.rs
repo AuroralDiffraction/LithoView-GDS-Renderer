@@ -6,7 +6,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use litho_core::custom::{Formula, Place, Side, OPS, SILICON};
 use litho_core::gds::{LayerKey, Library};
 use litho_core::geom::{Pt, Rect, Xf};
-use litho_core::identify::{disagrees, key_name, Guess, Sure};
+use litho_core::identify::{disagrees, key_name, Evidence, Guess, Sure};
 use litho_core::image::{length_label, mix, nice};
 use litho_core::mesh::Triangulator;
 use litho_core::palette::{distinct, hex, swatches};
@@ -24,6 +24,16 @@ const FAIR: Color32 = Color32::from_rgb(222, 200, 100);
 const POOR: Color32 = Color32::from_rgb(240, 150, 80);
 const MINE: Color32 = Color32::from_rgb(120, 180, 250);
 
+/// Who decided what a layer is.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    /// It was so when the window opened, or was filled in.
+    Start,
+    User,
+    /// Guessed again after the user had set this other layer.
+    Follows(LayerKey),
+}
+
 struct Row {
     key: LayerKey,
     name: String,
@@ -31,6 +41,7 @@ struct Row {
     id: Option<String>,
     /// What it was when the window opened.
     was: Option<String>,
+    by: By,
     guess: Option<usize>,
 }
 
@@ -73,7 +84,10 @@ pub struct Mapper {
     base: Tech,
     colors: HashMap<String, String>,
     choices: Vec<(String, String)>,
-    guesses: Arc<Vec<Guess>>,
+    guesses: Vec<Guess>,
+    /// The guesses without any help from the user, and what they were made from.
+    first: Vec<Guess>,
+    evidence: Arc<Evidence>,
     origin: Origin,
     names: Vec<MapEntry>,
     lib: Arc<Library>,
@@ -110,6 +124,7 @@ impl Mapper {
                     shapes: n,
                     was: id.clone(),
                     id,
+                    by: By::Start,
                     guess: s.guesses.iter().position(|g| g.key == k),
                 }
             })
@@ -132,7 +147,9 @@ impl Mapper {
             base,
             colors: HashMap::new(),
             choices,
-            guesses: s.guesses.clone(),
+            guesses: s.guesses.to_vec(),
+            first: vec![],
+            evidence: s.evidence.clone(),
             origin: s.origin,
             names: s.names.clone(),
             lib: s.lib.clone(),
@@ -151,8 +168,9 @@ impl Mapper {
         };
         if s.top != s.guess_top {
             // The suggested places belong to another cell.
-            m.guesses = Arc::new(m.guesses.iter().cloned().map(|g| Guess { places: vec![], ..g }).collect());
+            m.guesses.iter_mut().for_each(|g| g.places.clear());
         }
+        m.first = m.guesses.clone();
         m.sort();
         // Start with the row that needs a look the most.
         let first = m.rows.iter().find(|r| m.doubt(r)).or(m.rows.iter().find(|r| r.id.as_deref() == Some("poly"))).or(m.rows.first()).map(|r| r.key);
@@ -184,6 +202,37 @@ impl Mapper {
 
     fn guess(&self, r: &Row) -> Option<&Guess> {
         r.guess.map(|g| &self.guesses[g])
+    }
+    /// The user says what a layer is. The layers that were only guessed are guessed again
+    /// with that in mind.
+    fn set(&mut self, row: usize, id: Option<String>) {
+        let cause = self.rows[row].key;
+        (self.rows[row].id, self.rows[row].by) = (id, By::User);
+        // Without shapes to go by, only what the user says counts; otherwise names and numbers
+        // are facts, too, unless the shapes contradict them.
+        let guessed = matches!(self.origin, Origin::Shapes | Origin::Unknown);
+        let sound = |r: &Row| r.id.is_some() && !self.guess(r).zip(r.id.as_ref().and_then(|i| self.base.index(i))).is_some_and(|(g, k)| disagrees(g, self.base.layers[k].kind));
+        let known = self.rows.iter().filter(|r| r.by == By::User || (!guessed && sound(r))).map(|r| (r.key, r.id.clone())).collect();
+        let wire = |id: &Option<String>| id.as_ref().is_some_and(|i| i == "li" || i == "mcon" || [("met"), ("via")].iter().any(|p| i.strip_prefix(p).is_some_and(|n| n.parse::<u32>().is_ok())));
+        for new in self.evidence.guess(&known) {
+            let Some(g) = self.guesses.iter().position(|g| g.key == new.key) else { continue };
+            let Some(r) = self.rows.iter_mut().find(|r| r.guess == Some(g)) else { continue };
+            let (old, best) = (self.guesses[g].best(), new.best());
+            // A layer that was sure stays, except that metals and vias are counted again.
+            if r.by == By::User || (old.sure == Sure::High && !(wire(&old.id) && wire(&best.id))) {
+                continue;
+            }
+            // Only assignments that come from the guess follow it.
+            if guessed && r.id == old.id && r.id != best.id {
+                (r.id, r.by) = (best.id.clone(), By::Follows(cause));
+            }
+            let places = std::mem::take(&mut self.guesses[g].places);
+            self.guesses[g] = Guess { places, ..new };
+        }
+    }
+    /// Other GDS layers with the same place in the stack.
+    fn twins(&self, r: &Row) -> Vec<String> {
+        self.rows.iter().filter(|o| r.id.is_some() && o.id == r.id && o.key != r.key).map(|o| key_name(o.key)).collect()
     }
     fn select(&mut self, s: Sel) {
         if self.sel.as_ref() == Some(&s) {
@@ -231,6 +280,13 @@ impl Mapper {
         let g = self.guess(r);
         let why = |id: &Option<String>| g.and_then(|g| g.picks.iter().find(|p| p.id == *id)).map(|p| p.why.clone()).unwrap_or_default();
         let look = g.map(|g| g.look.clone()).unwrap_or_default();
+        if r.by == By::User {
+            return ("set by you".into(), MINE, "You chose this".into());
+        }
+        if let (By::Follows(k), Some(b)) = (r.by, g.map(|g| g.best())) {
+            let (text, tint) = if b.sure == Sure::Low { ("updated, unsure", POOR) } else { ("updated", MINE) };
+            return (text.into(), tint, format!("Changed after you set {}: {}", key_name(k), b.why));
+        }
         if r.id != r.was {
             return ("changed".into(), MINE, "Set by you in this window".into());
         }
@@ -331,6 +387,10 @@ impl Mapper {
             Origin::Unknown => "Nothing is known about these layers.".into(),
         };
         ui.label(format!("{what} {}", if odd > 0 { format!("{odd} {} a look, marked in orange.", if odd == 1 { "needs" } else { "need" }) } else { "Select one to see it in the preview.".into() }));
+        let twice = self.rows.iter().filter(|r| !self.twins(r).is_empty()).count();
+        if twice > 0 {
+            ui.colored_label(FAIR, format!("{twice} GDS layers share a layer of the stack, marked as duplicate. That is allowed; they are drawn together."));
+        }
         ui.horizontal(|ui| {
             if ui.button("Load layer map…").on_hover_text("Cadence Virtuoso stream map or technology file, Innovus map, or KLayout .lyp").clicked() {
                 load = true;
@@ -340,7 +400,7 @@ impl Mapper {
                     if ui.button(text).on_hover_text(tip).clicked() {
                         for r in &mut self.rows {
                             if let Some(id) = r.guess.and_then(|g| f(r, &self.guesses[g])) {
-                                r.id = id;
+                                (r.id, r.by) = (id, By::Start);
                             }
                         }
                         ui.close();
@@ -348,7 +408,11 @@ impl Mapper {
                 };
                 fill(ui, "Unassigned layers from their shapes", "Keeps every layer that is already in the stack", &|r, g| r.id.is_none().then(|| g.best().id.clone()));
                 fill(ui, "All layers from their shapes", "Replaces the whole assignment by the best guesses", &|_, g| Some(g.best().id.clone()));
-                fill(ui, "Undo all changes", "Back to what it was when this window opened", &|r, _| Some(r.was.clone()));
+                if ui.button("Undo all changes").on_hover_text("Back to what it was when this window opened").clicked() {
+                    self.rows.iter_mut().for_each(|r| (r.id, r.by) = (r.was.clone(), By::Start));
+                    self.guesses = self.first.clone();
+                    ui.close();
+                }
             });
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter").desired_width(110.0));
             if ui.checkbox(&mut self.by_number, "By number").on_hover_text("Sort by GDS number instead of stack order").changed() {
@@ -373,6 +437,7 @@ impl Mapper {
                         continue;
                     }
                     let (tag, tint, why) = self.verdict(r);
+                    let twins = self.twins(r);
                     let look = self.guess(r).map(|g| g.look.clone()).unwrap_or_default();
                     match r.id.as_ref().and_then(|id| t.index(id)) {
                         Some(k) => {
@@ -397,10 +462,15 @@ impl Mapper {
                     let mut id = r.id.clone();
                     let key = r.key;
                     if self.choose(ui, i, &mut id) {
-                        self.rows[i].id = id;
+                        self.set(i, id);
                         pick = Some(key);
                     }
-                    ui.colored_label(tint, tag).on_hover_text(why);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(tint, tag).on_hover_text(why);
+                        if !twins.is_empty() {
+                            ui.colored_label(FAIR, "duplicate").on_hover_text(format!("{} is also given to {}. Both are drawn as one layer.", self.label(&self.rows[i].id), twins.join(", ")));
+                        }
+                    });
                     ui.end_row();
                 }
             });
@@ -709,11 +779,11 @@ impl Mapper {
             let Some(g) = self.rows[r].guess.map(|g| self.guesses[g].clone()) else { return };
             ui.add_space(4.0);
             ui.weak(format!("{}. Going by the shapes it could be:", g.look));
-            egui::ScrollArea::vertical().id_salt("picks").show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("picks").auto_shrink([false, true]).show(ui, |ui| {
                 for p in &g.picks {
                     ui.horizontal(|ui| {
-                        if ui.radio(self.rows[r].id == p.id, self.label(&p.id)).clicked() {
-                            self.rows[r].id = p.id.clone();
+                        if ui.radio(self.rows[r].id == p.id, self.label(&p.id)).on_hover_text("Set or confirm this. The layers that are only guessed are then guessed again").clicked() {
+                            self.set(r, p.id.clone());
                         }
                         let (t, c) = match p.sure {
                             Sure::High => ("sure", GOOD),
@@ -926,4 +996,58 @@ pub fn swatch(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, c
         });
     });
     *c != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use litho_core::session::OpenOpts;
+
+    fn mapper() -> Mapper {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/examples/uart_top.gds");
+        let s = Session::open(std::path::Path::new(file), &OpenOpts::default()).unwrap();
+        Mapper::new(&s)
+    }
+    fn row(m: &Mapper, key: LayerKey) -> usize {
+        m.rows.iter().position(|r| r.key == key).unwrap()
+    }
+    fn id(m: &Mapper, key: LayerKey) -> &str {
+        m.rows[row(m, key)].id.as_deref().unwrap_or("-")
+    }
+
+    #[test]
+    fn guessed_rows_follow_a_choice() {
+        let mut m = mapper();
+        // As if the file came from an unknown process.
+        m.origin = Origin::Shapes;
+        for i in 0..m.rows.len() {
+            m.rows[i].id = m.guess(&m.rows[i]).and_then(|g| g.best().id.clone());
+        }
+        assert_eq!((id(&m, (67, 20)), id(&m, (68, 20)), id(&m, (68, 44))), ("met1", "met2", "via2"));
+        // A choice that was made by hand stays, also when later ones say otherwise.
+        let (poly, li) = (row(&m, (66, 20)), row(&m, (67, 20)));
+        m.set(poly, Some("poly".into()));
+        m.set(li, Some("li".into()));
+        assert_eq!((id(&m, (67, 44)), id(&m, (68, 20)), id(&m, (68, 44)), id(&m, (72, 20))), ("mcon", "met1", "via1", "met5"));
+        let met1 = row(&m, (68, 20));
+        assert!(m.rows[met1].by == By::Follows((67, 20)) && m.rows[poly].by == By::User);
+        assert_eq!(m.verdict(&m.rows[met1]).0, "updated");
+        assert!(m.twins(&m.rows[met1]).is_empty());
+        // Two layers may share a place; both are marked.
+        let top = row(&m, (72, 20));
+        m.set(top, Some("met1".into()));
+        m.set(met1, Some("met1".into()));
+        assert_eq!((m.twins(&m.rows[met1]), m.twins(&m.rows[top])), (vec!["72/20".to_string()], vec!["68/20".to_string()]));
+    }
+
+    #[test]
+    fn known_rows_stay() {
+        let mut m = mapper();
+        let before: Vec<_> = m.rows.iter().map(|r| r.id.clone()).collect();
+        let r = row(&m, (69, 20));
+        m.set(r, Some("met4".into()));
+        for (i, b) in before.iter().enumerate().filter(|b| b.0 != r) {
+            assert_eq!(&m.rows[i].id, b, "{}", key_name(m.rows[i].key));
+        }
+    }
 }

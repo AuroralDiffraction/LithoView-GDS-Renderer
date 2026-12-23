@@ -121,7 +121,8 @@ pub struct Scene {
     /// larger side; 1 spreads them over that height. 0 is the real stack. Takes effect on
     /// [`restack`](Scene::restack).
     pub explode: f64,
-    pub cells: Vec<SCell>,
+    /// Shared, so that copies for background work cost no memory.
+    pub cells: Arc<Vec<SCell>>,
     pub top: usize,
     /// Bodies that are cuts (contacts and vias).
     pub cuts: u64,
@@ -197,7 +198,7 @@ impl Scene {
             sc.insts = insts;
             sc.nodes = nodes;
         }
-        Scene { lib, tech, solids, explode: 0.0, cells, top, cuts, doping, notes }
+        Scene { lib, tech, solids, explode: 0.0, cells: Arc::new(cells), top, cuts, doping, notes }
     }
 
     /// Applies new thicknesses. Geometry is stored without heights, so this is instant.

@@ -299,7 +299,7 @@ pub fn pins(s: &Session) -> Result<Value> {
 /// `at` (point in um), with the pins of placed cells it reaches.
 pub fn nets(s: &Session, a: &Value) -> Result<Value> {
     let sc = &s.scene;
-    let list = sc.nets();
+    let list = sc.nets()?;
     let k = sc.dbu();
     let limit = num(a, "limit")?.unwrap_or(100.0) as usize;
     let u = |v: f64| (v * k * 1e6).round() / 1e6;

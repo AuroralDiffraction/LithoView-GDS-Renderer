@@ -40,6 +40,7 @@ Started without a file, it offers two built-in examples to try:
 | Pull the layers apart | *Explode* slider at the top of the 3D view. The silicon block and isolation stay. The wells rise as one layer, the transistors (poly, gate oxide, channels, source/drain and taps) as one layer above them, so each device stays whole, then the metals one gap per layer, each over a labelled plane. Contacts and vias become faint grey connectors that span from the layer below to the layer above, so the metals lead. 1 spreads them over a height equal to the width of the layout |
 | Show pins and text | *Labels* (L). The text labels of the cell being viewed, not those of the cells placed in it, in the top and 3D views and in the exported top view. Each sits on the layer it labels, in that layer's colour, and hides with it. Choose another cell in the cell list to see its pins |
 | See which block is where | Point at a block (a placed cell) in the top or 3D view: it is outlined and its cell name and size are shown, with the blocks nested inside it at that point. A block in an array also shows its column and row |
+| Choose a cell | The list at the top shows the cells as a tree, with how often each is placed. The arrows unfold it; typing finds a cell anywhere and shows what it lies in |
 | Open a block | Double-click it in the top view, or Ctrl+double-click in the 3D view, to make it the viewed cell. *Up to …* at the top of the top view, or Backspace, goes back to the cell it was opened from |
 | See what a wire is | Point at it in the top or 3D view: its layer, its net and the cell it is drawn in, above the block it lies in. Nets are found in the background when a layout or cell is opened |
 | Follow a net | Click a wire, in either view. Its net lights up through every layer, down to the transistors, and the rest dims. A panel lists its layers and the pins of placed cells it reaches. Click elsewhere or press Esc to clear |
@@ -171,6 +172,8 @@ Labels of the viewed cell name the nets. Labels inside placed cells (standard-ce
 
 On the examples, each port lands on a net of its own, and labels with the same text never end up on different nets. The UART (258 k shapes) takes under a second.
 
+Every placed shape has to be held in memory for this, so nets are left out for cells that place more than 8 million conductor shapes and labels. The status bar then says *Nets off*; open a smaller block to trace nets in it.
+
 This is a layout view of connectivity, not LVS. It does not compare against a netlist. It does not see devices other than transistors, or resistors drawn as poly.
 
 ## The process stack
@@ -213,6 +216,10 @@ The left side lists every GDS layer and what it stands for. The right side shows
 - **With a layer map.** Names decide. A layer whose shapes clearly say something else is marked, and so is one that the map leaves out.
 - **Built-in process.** The numbers decide, unless the shapes contradict them, as when another process uses the same numbers.
 
+Set a layer by hand, or confirm its guess, and the layers that are not sure are guessed again with that in mind; those that changed are marked *updated*. For example, once the lowest metal is set to *Local interconnect*, every metal and via above it counts one lower. Layers that you set stay as they are, and names and numbers from a map or a built-in process are not overruled.
+
+Several GDS layers may have the same place in the stack. They are marked *duplicate* and drawn together.
+
 How shapes give a layer away:
 
 | Layer | Recognised by |
@@ -220,12 +227,12 @@ How shapes give a layer away:
 | Contact, vias | Small identical squares |
 | Poly, active | The two layers that cross each other and share the contacts, never both under one contact. Poly is the narrower one |
 | Metal 1 | Covers every contact |
-| Metal *n* | Covers the vias that also lie in the metal below. The chain goes on for as many metals as there are |
+| Metal *n* | Covers the vias that also lie in the metal below. The chain goes on for as many metals as there are. They are numbered by GDS number, lowest first; if the vias suggest another order, that is the second guess |
 | N+ and P+ implant | Divide the active silicon between them |
 | N-well | Large areas that hold all gates of one type |
-| Pins, labels, markers | Lie inside another layer with the same number |
+| Pins, labels, fill, markers | Datatypes other than 0 where the number has a datatype 0, which is taken as the drawing layer. Without a datatype 0: lie inside another layer with the same number |
 
-Shapes cannot tell a local interconnect from a first metal, so for SKY130 it would be called metal 1 and every metal above would count one higher (the numbers of SKY130 are known, so this only matters for unknown files). Layouts without transistors, such as a single bipolar device, give little to go by. In a layout with only one kind of well and implant, which one is n and which is p follows from the usual larger size of PMOS gates.
+Shapes cannot tell a local interconnect from a first metal, so for SKY130 it would be called metal 1 and every metal above would count one higher until you set it in the mapper (the numbers of SKY130 are known, so this only matters for unknown files). Layouts without transistors, such as a single bipolar device, give little to go by. In a layout with only one kind of well and implant, which one is n and which is p follows from the usual larger size of PMOS gates.
 
 ### Added layers
 
@@ -287,6 +294,10 @@ Measured on an i7-14700KF and RTX 4070 Ti SUPER. Top and 3D are software renders
 - A layer map carries no thicknesses, so heights of other processes are typical values until you set them.
 - Bipolar, high-voltage and other special devices are shown with the MOS rules above.
 - The HTML viewer holds the whole selected cell; choose a smaller cell with `--cell` to export less.
+
+## If it closes by itself
+
+LithoView shows the reason and adds it to `%TEMP%\lithoview-crash.txt`. If the graphics card reports an error, for example because its memory is full, the views restart with less detail instead, and that is noted in the same file.
 
 ## Code
 

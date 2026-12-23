@@ -14,6 +14,12 @@
 use crate::geom::{Pt, Rect, Xf};
 use crate::scene::Scene;
 use crate::tech::Kind;
+use anyhow::{ensure, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Most placed shapes and labels that nets are looked for in. Each one is held in memory
+/// (about 200 bytes), and a small file can place billions.
+pub const MAX_SHAPES: f64 = 8e6;
 
 /// One flattened conductor shape.
 #[derive(Clone, Debug)]
@@ -181,8 +187,34 @@ fn role(k: Kind) -> Option<bool> {
 }
 
 impl Scene {
-    /// Extracts the nets of the viewed cell.
-    pub fn nets(&self) -> Netlist {
+    /// Conductor shapes and labels that [`Scene::nets`] would have to list, counted without
+    /// listing them.
+    fn net_load(&self, conductor: u64) -> f64 {
+        fn load(sc: &Scene, c: usize, mask: u64, known: &mut [Option<f64>]) -> f64 {
+            if let Some(v) = known[c] {
+                return v;
+            }
+            let cell = &sc.cells[c];
+            let own: usize = cell.chunks.iter().flat_map(|h| &h.parts).filter(|p| mask >> p.cov.solid & 1 == 1).map(|p| (p.end - p.start) as usize).sum();
+            let labels = sc.lib.cells.get(c).map_or(0, |l| l.labels.len());
+            // The placement itself takes time, too, even when it is empty.
+            let mut v = 1.0 + (own + labels) as f64;
+            for t in &cell.insts {
+                v += t.cols as f64 * t.rows as f64 * load(sc, t.cell as usize, mask, known);
+            }
+            known[c] = Some(v);
+            v
+        }
+        load(self, self.top, conductor, &mut vec![None; self.cells.len()])
+    }
+
+    /// Extracts the nets of the viewed cell. Fails when it has more than [`MAX_SHAPES`].
+    pub fn nets(&self) -> Result<Netlist> {
+        self.nets_until(&AtomicBool::new(false))
+    }
+
+    /// As [`Scene::nets`]; gives up soon after `stop` is set.
+    pub fn nets_until(&self, stop: &AtomicBool) -> Result<Netlist> {
         let base = self.tech.solids();
         let n = self.solids.len().min(base.len());
         let roles: Vec<Option<bool>> = (0..n).map(|i| role(self.tech.layers[self.solids[i].layer].kind)).collect();
@@ -204,6 +236,9 @@ impl Scene {
         }
         let conductor: u64 = (0..n).filter(|&i| roles[i].is_some()).fold(0, |m, i| m | 1 << i);
 
+        let load = self.net_load(conductor);
+        ensure!(load <= MAX_SHAPES, "this cell places {:.0} million shapes, too many to find nets in (at most {:.0} million); open a smaller block", load / 1e6, MAX_SHAPES / 1e6);
+
         // Flatten the conductors and the labels of the placed cells.
         let mut shapes = vec![];
         let mut pins = vec![];
@@ -214,6 +249,7 @@ impl Scene {
         order.sort_unstable_by(|&a, &b| shapes[a as usize].bbox.x0.total_cmp(&shapes[b as usize].bbox.x0));
         let mut up = Union((0..shapes.len() as u32).collect());
         for (k, &i) in order.iter().enumerate() {
+            ensure!(k % 1024 != 0 || !stop.load(Ordering::Relaxed), "stopped");
             let a = &shapes[i as usize];
             for &j in &order[k + 1..] {
                 let b = &shapes[j as usize];
@@ -273,7 +309,7 @@ impl Scene {
                 }
             }
         }
-        list
+        Ok(list)
     }
 
     /// A shape of layer `layer` at `at`.
@@ -445,7 +481,7 @@ mod tests {
     /// Every label of the viewed cell names one net, and different names never share one:
     /// a short between two named nets would show here.
     fn check_names(s: &Session) -> Netlist {
-        let list = s.scene.nets();
+        let list = s.scene.nets().unwrap();
         let mut seen = std::collections::HashMap::new();
         for p in s.scene.pins() {
             let l = p.layer.unwrap();
@@ -501,6 +537,21 @@ mod tests {
         assert!(list.shape_at(&s.scene, x, y, None, u64::MAX).is_some());
     }
 
+    /// A small file can place more shapes than fit in memory. That must be an error, not
+    /// the end of the program.
+    #[test]
+    fn huge_arrays_are_refused_before_they_fill_the_memory() {
+        let huge = |n| Session::from_library("x.gds".into(), crate::session::demo::array(n, n), &OpenOpts::default()).unwrap();
+        let e = huge(20_000).scene.nets().unwrap_err().to_string();
+        assert!(e.contains("too many"), "{e}");
+        // The count is the number of shapes and labels, and never less than what is listed.
+        let s = huge(8);
+        let list = s.scene.nets().unwrap();
+        let load = s.scene.net_load(u64::MAX);
+        assert!(load >= list.shapes.len() as f64 && load < MAX_SHAPES);
+        assert!(s.scene.nets_until(&AtomicBool::new(true)).is_err());
+    }
+
     #[test]
     fn shapes_meet_only_where_they_should() {
         let sq = |x: f64, y: f64, w: f64| vec![[x, y], [x + w, y], [x + w, y + w], [x, y + w]];
@@ -522,7 +573,7 @@ mod timing {
         for f in ["tele_ota.gds", "uart_top.gds"] {
             let s = super::tests::open_pub(f);
             let t = std::time::Instant::now();
-            let l = s.scene.nets();
+            let l = s.scene.nets().unwrap();
             let named = l.nets.iter().filter(|n| n.name.is_some()).count();
             eprintln!("{f}: {} shapes, {} nets ({named} named) in {:?}", l.shapes.len(), l.nets.len(), t.elapsed());
         }

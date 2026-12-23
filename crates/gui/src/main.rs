@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cells;
 mod gpu;
 mod mapper;
 mod shotgpu;
@@ -34,6 +35,44 @@ const CUT: Color32 = Color32::from_rgb(255, 214, 64);
 const BLOCK: Color32 = Color32::from_rgb(110, 200, 255);
 const VIEW3: Color32 = Color32::from_rgb(96, 170, 255);
 
+/// Errors of the graphics card, picked up by the next frame. Left alone, wgpu would end the
+/// program at the first one.
+static GPU_ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+/// Where the reason for a crash is written.
+fn crash_file() -> PathBuf {
+    std::env::temp_dir().join("lithoview-crash.txt")
+}
+
+/// Adds a report to [`crash_file`].
+fn report(text: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crash_file()) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "LithoView {} at {t} (seconds since 1970)\n{text}\n", env!("CARGO_PKG_VERSION"));
+    }
+}
+
+/// The program has no console, so say why it ends: in a file and, unless it runs from a
+/// script, in a message.
+fn explain_crashes(quiet: bool) {
+    let main = std::thread::current().id();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        before(p);
+        report(&format!("{p}\n{}", std::backtrace::Backtrace::force_capture()));
+        // Background work that fails is reported where its result is awaited.
+        if !quiet && std::thread::current().id() == main {
+            let text = format!("LithoView has to close because of an error:\n\n{p}\n\nDetails are in {}", crash_file().display());
+            // From another thread, as this one may be in the middle of a window message.
+            let _ = std::thread::spawn(move || {
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("LithoView").set_description(text).show();
+            })
+            .join();
+        }
+    }));
+}
+
 fn main() -> eframe::Result {
     let mut file = None;
     let mut shot = None;
@@ -55,6 +94,7 @@ fn main() -> eframe::Result {
             _ => file = Some(PathBuf::from(a)),
         }
     }
+    explain_crashes(shot.is_some());
     let mut opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1480.0, 920.0]).with_min_inner_size([760.0, 480.0]).with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
@@ -76,6 +116,14 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             let rs = cc.wgpu_render_state.as_ref().ok_or("this program needs a GPU that supports wgpu")?;
+            rs.device.on_uncaptured_error(std::sync::Arc::new(|e: egui_wgpu::wgpu::Error| {
+                if let Ok(mut l) = GPU_ERRORS.lock() {
+                    // One failure makes many others follow.
+                    if l.len() < 20 {
+                        l.push(e.to_string());
+                    }
+                }
+            }));
             let gpu = Gpu::new(rs);
             let (p2, p3) = (gpu.pane(rs), gpu.pane(rs));
             let mut app = App {
@@ -91,7 +139,6 @@ fn main() -> eframe::Result {
                 frames: 0,
                 start: demo_view,
                 translucent,
-                cell_filter: String::new(),
                 play,
                 map: None,
                 waiting: None,
@@ -240,7 +287,11 @@ struct Doc {
     hover3: (String, Vec<Block>, Option<usize>),
     /// Nets of the viewed cell, the job finding them, and what they were found for.
     nets: Option<std::sync::Arc<Netlist>>,
-    nets_job: Option<Receiver<Netlist>>,
+    nets_job: Option<Receiver<anyhow::Result<Netlist>>>,
+    /// Ends the net search when it is no longer wanted.
+    nets_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Why there are no nets.
+    nets_off: Option<String>,
     nets_key: String,
     /// Conductor shape under the pointer in the top view.
     wire: Option<usize>,
@@ -248,11 +299,16 @@ struct Doc {
     net: Option<(u32, Vec<(u16, u32, Vec<[f64; 2]>)>)>,
     /// Cells opened from a block, to go back up: the parent of the viewed cell is last.
     trail: Vec<String>,
+    /// The hierarchy for the cell menu, made when it is first shown.
+    tree: Option<cells::CellTree>,
     /// Realistic die shot in the 3D pane.
     realistic: bool,
     real: Option<Real>,
     /// The material maps being made in the background.
     real_job: Option<std::sync::mpsc::Receiver<Real>>,
+    /// The cell and the stack that the die shot was made for.
+    real_key: (usize, String),
+    real_failed: bool,
     /// Colour palette in use, by its short name, and the stack's own colours to go back to.
     palette: &'static str,
     pdk_colors: HashMap<String, String>,
@@ -310,7 +366,6 @@ struct App {
     start: Option<[f64; 4]>,
     /// First document opens in translucent mode.
     translucent: bool,
-    cell_filter: String,
     play: Option<Play>,
     map: Option<Mapper>,
     /// Layer map or stack that was dropped before any layout.
@@ -320,6 +375,12 @@ struct App {
 
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
+}
+
+impl Drop for Doc {
+    fn drop(&mut self) {
+        self.nets_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Doc {
@@ -340,18 +401,24 @@ impl Doc {
         let key = format!("{} {}", sc.top, sc.tech.layers.iter().map(|l| l.gds.join(",")).collect::<Vec<_>>().join(";"));
         if key != self.nets_key {
             self.nets_key = key;
-            (self.nets, self.net, self.wire) = (None, None, None);
+            (self.nets, self.net, self.wire, self.nets_off) = (None, None, None, None);
+            self.nets_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.nets_stop = Default::default();
+            let stop = self.nets_stop.clone();
             let (tx, rx) = channel();
             let sc = sc.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(sc.nets());
+                let _ = tx.send(sc.nets_until(&stop));
             });
             self.nets_job = Some(rx);
         }
         if let Some(rx) = &self.nets_job {
             match rx.try_recv() {
                 Ok(n) => {
-                    self.nets = Some(std::sync::Arc::new(n));
+                    match n {
+                        Ok(n) => self.nets = Some(std::sync::Arc::new(n)),
+                        Err(e) => self.nets_off = Some(e.to_string()),
+                    }
                     self.nets_job = None;
                     ctx.request_repaint();
                 }
@@ -451,13 +518,18 @@ impl Doc {
             hover3: (String::new(), vec![], None),
             nets: None,
             nets_job: None,
+            nets_stop: Default::default(),
+            nets_off: None,
             nets_key: String::new(),
             wire: None,
             net: None,
             trail: vec![],
+            tree: None,
             realistic: false,
             real: None,
             real_job: None,
+            real_key: (usize::MAX, String::new()),
+            real_failed: false,
             palette: "pdk",
             pdk_colors: s.scene.tech.layers.iter().map(|l| (l.id.clone(), l.color.clone())).collect(),
             center: e.center(),
@@ -919,31 +991,12 @@ impl App {
 
     fn cell_menu(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &mut self.doc else { return };
-        let name = d.s.lib.cells[d.s.top].name.clone();
-        let mut pick = None;
-        let filter = &mut self.cell_filter;
-        egui::ComboBox::from_id_salt("cell")
-            .selected_text(name)
-            .width(240.0)
-            .height(420.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(filter).hint_text("Filter cells"));
-                let c = d.s.cells(filter, 200);
-                for x in c["cells"].as_array().into_iter().flatten() {
-                    let n = x["name"].as_str().unwrap_or("");
-                    if ui.selectable_label(false, n).clicked() {
-                        pick = Some(n.to_string());
-                    }
-                }
-                if c["total"].as_u64() > Some(200) {
-                    ui.weak("Type to narrow the list");
-                }
-            });
-        if let Some(n) = pick {
+        let tree = d.tree.get_or_insert_with(|| cells::CellTree::new(&d.s.lib));
+        if let Some((name, above)) = tree.menu(ui, &d.s.lib, d.s.top, &d.trail) {
             egui::Popup::close_all(ui.ctx());
-            d.trail.clear();
-            self.open_cell(&n);
+            // Up leads back through the hierarchy.
+            d.trail = above;
+            self.open_cell(&name);
         }
     }
 
@@ -1616,7 +1669,7 @@ impl App {
         if d.realistic {
             // The GPU pane is not drawn; the die shot is pending while its maps are made.
             real_view(d, ui, rect, &resp, rs);
-            self.p3.pending = d.real.is_none();
+            self.p3.pending = d.real_job.is_some();
             return;
         }
         let dbu = d.s.scene.dbu();
@@ -1860,28 +1913,55 @@ impl App {
 /// wheel zooms; the image is rendered on the CPU, coarsely while it moves.
 fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response, rs: &egui_wgpu::RenderState) {
     use litho_core::shot::ShotOpts;
-    if d.real.is_none() {
-        // Made once, in the background, so the window stays responsive.
-        if let Some(rx) = &d.real_job {
-            if let Ok(r) = rx.try_recv() {
-                d.real = Some(r);
-                d.real_job = None;
+    // Made in the background, so the window stays responsive, and again when another cell is
+    // opened or the stack changes.
+    if let Some(rx) = &d.real_job {
+        match rx.try_recv() {
+            Ok(mut r) => {
+                if let Some(old) = &d.real {
+                    (r.spin, r.tilt, r.turn, r.zoom, r.vivid, r.turning) = (old.spin, old.tilt, old.turn, old.zoom, old.vivid, old.turning);
+                }
+                (d.real, d.real_job) = (Some(r), None);
             }
-        } else {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (sc, ctx) = (d.s.scene.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(Real::new(&sc));
-                ctx.request_repaint();
-            });
-            d.real_job = Some(rx);
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => (d.real_job, d.real_failed) = (None, true),
         }
-        if d.real.is_none() {
-            let paint = ui.painter_at(rect);
-            paint.rect_filled(rect, 0.0, Color32::from_rgb(12, 13, 18));
-            paint.text(rect.center(), Align2::CENTER_CENTER, "Preparing the die shot…", FontId::proportional(15.0), Color32::from_gray(200));
-            return;
-        }
+    }
+    let sc = &d.s.scene;
+    let stack = sc.tech.layers.iter().map(|l| format!("{} {:?} {} {:?} {:?} {}", l.id, l.kind, l.thickness, l.formula, l.place, l.gds.join(","))).collect::<String>();
+    let key = (d.s.top, stack);
+    if d.real_key.0 != key.0 {
+        d.real = None;
+    }
+    if d.real_key != key && d.real_job.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (sc, ctx) = (sc.clone(), ui.ctx().clone());
+        std::thread::spawn(move || {
+            // Wakes the window also when this fails.
+            struct Wake(egui::Context);
+            impl Drop for Wake {
+                fn drop(&mut self) {
+                    self.0.request_repaint();
+                }
+            }
+            let wake = Wake(ctx);
+            let r = Real::new(&sc);
+            let _ = tx.send(r);
+            drop(tx);
+            drop(wake);
+        });
+        (d.real_job, d.real_key, d.real_failed) = (Some(rx), key, false);
+    }
+    if d.real.is_none() {
+        let paint = ui.painter_at(rect);
+        paint.rect_filled(rect, 0.0, Color32::from_rgb(12, 13, 18));
+        let text = if d.real_failed { "The die shot could not be made" } else { "Preparing the die shot…" };
+        paint.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), Color32::from_gray(200));
+        let bar = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(rect.width() - 40.0, 24.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            d.realistic &= !ui.button("Model").on_hover_text("Back to the layer model").clicked();
+        });
+        return;
     }
     let r = d.real.as_mut().unwrap();
     let mut moving = false;
@@ -2101,6 +2181,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.gpu_errors();
         self.poll();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
@@ -2122,6 +2203,10 @@ impl eframe::App for App {
                         count(d.flat),
                         count((self.p2.tris + self.p3.tris) as f64)
                     ));
+                    if let Some(why) = &d.nets_off {
+                        ui.separator();
+                        ui.weak("Nets off").on_hover_text(format!("Nets cannot be highlighted: {why}"));
+                    }
                     ui.separator();
                 }
                 ui.add(egui::Label::new(&self.status).truncate());
@@ -2197,6 +2282,19 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// After an error of the graphics card, goes on with less detail and says so.
+    fn gpu_errors(&mut self) {
+        let e = GPU_ERRORS.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+        let Some(first) = e.first() else { return };
+        report(&format!("Graphics errors, not fatal:\n{}", e.join("\n")));
+        self.gpu.recover([&mut self.p2, &mut self.p3]);
+        if let Some(d) = &mut self.doc {
+            (d.real, d.real_job, d.realistic) = (None, None, false);
+            d.real_key = (usize::MAX, String::new());
+            d.mini = None;
+        }
+        self.error = Some(format!("The graphics card reported an error, probably because its memory is full. The views were restarted with less detail.\n\n{}", first.chars().take(400).collect::<String>()));
+    }
     /// Files dropped on the window: a layout, a stack, a layer map, or several at once.
     fn dropped(&mut self, files: Vec<PathBuf>, ctx: &egui::Context) {
         let (mut gds, mut o) = (None, None::<OpenOpts>);
