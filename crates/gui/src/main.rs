@@ -385,6 +385,11 @@ struct Doc {
     flat: f64,
     /// Point of the model that the current drag in the 3D view holds on to.
     held: Option<glam::DVec3>,
+    /// What the turning wheel zooms to: cursor, point, its distance at first, time of the
+    /// last turn.
+    grip: Option<(Pos2, glam::DVec3, f64, f64)>,
+    /// View and height range before the layers were pulled apart, and the view that gave.
+    unexploded: Option<(Camera, (f64, f64), Camera)>,
     /// Cut plane of the last 3D frame, with the kept side on its left.
     plane: Option<[(f64, f64); 2]>,
     /// The 3D view was sent to another place since the last frame.
@@ -599,6 +604,8 @@ impl Doc {
             fitted3: false,
             flat: s.flat_polys(),
             held: None,
+            grip: None,
+            unexploded: None,
             plane: None,
             jumped: false,
             look: Look { fade: true, trench: true },
@@ -1781,8 +1788,19 @@ impl App {
             if let Some(p) = resp.hover_pos() {
                 let z = ui.input(|i| i.smooth_scroll_delta().y as f64 * 0.004 + (i.zoom_delta() as f64).ln());
                 if z != 0.0 {
-                    m.zoom(cam, at(p), (-z).exp());
+                    let now = ui.input(|i| i.time);
+                    // Faded layers are passed on the way, so there the aim moves on in time.
+                    let same = d.grip.filter(|g| g.0.distance(p) < 2.0 && now - g.3 < 0.4 && !(d.look.fade && (g.1 - cam.eye()).length() < g.2 * 0.5));
+                    let (p, to, far, _) = same.unwrap_or_else(|| {
+                        let to = m.grip(cam, at(p));
+                        (p, to, (to - cam.eye()).length(), now)
+                    });
+                    d.grip = Some((p, to, far, now));
+                    m.zoom_to(cam, to, (-z).exp());
                 }
+            }
+            if resp.dragged() {
+                d.grip = None;
             }
             if resp.hovered() && !ui.ctx().egui_wants_keyboard_input() {
                 // WASD or arrows move over the wafer, E and Q move closer and away.
@@ -1963,7 +1981,22 @@ impl App {
             ui.spacing_mut().slider_width = 90.0;
             let explode = egui::Slider::new(&mut d.s.scene.explode, 0.0..=1.5).text("Explode").custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v:.2}") });
             if ui.add(explode).on_hover_text("Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.").changed() {
+                let was = d.s.scene.z_range(mask);
                 d.s.scene.restack();
+                d.grip = None;
+                // Keep the stack in view. Unless the camera was moved in between, start from
+                // the view before, so that pushing the layers together brings it back.
+                let same = |a: &Camera, b: &Camera| (a.eye() - b.eye()).length() < 1e-6 * a.distance && a.azimuth == b.azimuth && a.elevation == b.elevation && a.z_scale == b.z_scale;
+                let (start, was) = d.unexploded.filter(|u| same(&u.2, &d.cam)).map_or((d.cam, was), |u| (u.0, u.1));
+                let m = Mover {
+                    sc: &d.s.scene,
+                    mask,
+                    size: (rect.width() as f64, rect.height() as f64),
+                    cut: d.plane.map(|p| (p, &d.section3)),
+                    look: d.look,
+                };
+                d.cam = m.follow_stack(&start, was);
+                d.unexploded = Some((start, was, d.cam));
             }
         });
         let r = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-232.0, 4.0), Vec2::new(228.0, 24.0));

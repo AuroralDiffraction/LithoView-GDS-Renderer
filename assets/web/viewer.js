@@ -958,12 +958,28 @@ function anchor(x, y) {
   const eye = eyeOf(), t = -eye[2] / r[2];
   return add(eye, r, r[2] < -1e-6 && t > 0 ? Math.min(t, cam.d * 3) : cam.d);
 }
-function limit(jumped = false) {
+// Corners of the box that holds the layout.
+function bounds() {
   const [z0, z1] = zRange();
-  cam.t[0] = clamp(cam.t[0], (B[0] - cx) * dbu, (B[2] - cx) * dbu);
-  cam.t[1] = clamp(cam.t[1], (B[1] - cy) * dbu, (B[3] - cy) * dbu);
-  cam.t[2] = clamp(cam.t[2], (z0 + tech.substrate) * state.z, Math.max(z1, 0) * state.z);
+  return [[(B[0] - cx) * dbu, (B[1] - cy) * dbu, (z0 + tech.substrate) * state.z], [(B[2] - cx) * dbu, (B[3] - cy) * dbu, Math.max(z1, 0) * state.z]];
+}
+function limit(jumped = false) {
   cam.el = clamp(cam.el, state.cut.on ? 2 : 10, 89.9);
+  const [lo, hi] = bounds();
+  if (cam.t.some((v, i) => v < lo[i] || v > hi[i])) {
+    // Sliding the centre along the line of sight leaves the picture as it is. Only when
+    // that line misses the layout does the camera have to move.
+    const eye = eyeOf(), { f } = basis();
+    let from = 1e-3, to = Infinity;
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(f[i]) > 1e-12) {
+        const a = (lo[i] - eye[i]) / f[i], b = (hi[i] - eye[i]) / f[i];
+        from = Math.max(from, Math.min(a, b)); to = Math.min(to, Math.max(a, b));
+      } else if (eye[i] < lo[i] || eye[i] > hi[i]) to = -Infinity;
+    }
+    if (from <= to) { cam.d = clamp(cam.d, from, to); cam.t = add(eye, f, cam.d); }
+    cam.t = cam.t.map((v, i) => clamp(v, lo[i], hi[i]));
+  }
   if (clip.length && keepSide(jumped)) section();
   moved = draw = true; raised = false;
 }
@@ -979,22 +995,57 @@ function pan(held, dx, dy) {
   cam.t = add(add(cam.t, [-r[1], r[0], 0], dy * k / slope), r, -dx * k);
   limit();
 }
-function zoom(x, y, k) {
+function zoom(x, y, k) { zoomTo(grip(x, y), k); }
+// The point a zoom at the cursor heads for. One turn of the wheel keeps it: what is under
+// the cursor can change from a wire to a layer far below it with every frame.
+function grip(x, y) {
+  settle(); limit();
+  // Beside the layout, its nearest part: heading for empty space would lose sight of it.
+  const r = rayAt(x, y), [lo, hi] = bounds();
+  return pick(r) || add(eyeOf(), r, cam.d).map((v, i) => clamp(v, lo[i], hi[i]));
+}
+function zoomTo(p, k) {
   // Far enough to see the whole die, back side included.
-  const p = anchor(x, y), eye = eyeOf(), z1 = zRange()[1], most = Math.max(size, z1 * state.z - dieBottom()) * 4 + 5;
+  const eye = eyeOf(), z1 = zRange()[1], most = Math.max(size, z1 * state.z - dieBottom()) * 4 + 5;
   const d = Math.max(Math.hypot(...add(p, eye, -1)), 1e-9);
   k = clamp(k * d, Math.min(0.3, d), Math.max(most, d * 0.9)) / d;
   cam.d = Math.max(cam.d * k, 1e-3);
   cam.t = add(add(p, add(eye, p, -1), k), basis().f, cam.d);
-  settle(); limit();
+  limit();
+}
+// Exploding keeps what stands on the visible part of the wafer in view, as Mover::follow_stack
+// does: the chip moves down as far as that takes, and away only when it no longer fits.
+let before = null; // view and heights before the layers were pulled apart, and the view that gave
+function followStack(was) {
+  const same = v => v.az === cam.az && v.el === cam.el && v.z === state.z && v.w === innerWidth && v.h === innerHeight && Math.hypot(...add(v.eye, eyeOf(), -1)) < 1e-6 * cam.d;
+  if (!before || !same(before.last)) before = { t: [...cam.t], d: cam.d, was };
+  cam.t = [...before.t]; cam.d = before.d;
+  const eye = eyeOf(), { r, u, f } = basis(), W = innerWidth / 2, H = innerHeight / 2, far = cam.d * 1e3;
+  const hits = [[-W, -H], [W, -H], [W, H], [-W, H]].map(q => {
+    const v = rayAt(...q), t = (cam.t[2] - eye[2]) / v[2];
+    return add(eye, v, v[2] < -1e-6 && t > 0 ? Math.min(t, far) : far);
+  });
+  const span = (i, a, b) => { const v = hits.map(p => p[i]), lo = Math.max(Math.min(...v), a), hi = Math.min(Math.max(...v), b); return lo <= hi ? [lo, hi] : [cam.t[i], cam.t[i]]; };
+  const xs = span(0, (B[0] - cx) * dbu, (B[2] - cx) * dbu), ys = span(1, (B[1] - cy) * dbu, (B[3] - cy) * dbu);
+  const beyond = (zs, side, t) => Math.max(...xs.flatMap(x => ys.flatMap(y => zs.map(z => { const v = add([x, y, z * state.z], eye, -1); return dot(v, side) - t * dot(v, f); }))));
+  const now = zRange(), need = (side, t) => beyond(now, side, t) - Math.max(beyond(before.was, side, t), 0);
+  const inset = px => tanHalf * Math.max(1 - px / H, 0.6), neg = v => v.map(q => -q);
+  const top = inset(44), bottom = inset(30), wide = tanHalf * W / H * 0.94;
+  const a = need(u, top), b = need(neg(u), bottom), c = need(r, wide), d = need(neg(r), wide);
+  const back = Math.max((a + b) / (top + bottom), (c + d) / (2 * wide), 0), slide = (a, b) => a > 0 ? a : b > 0 ? -b : 0;
+  cam.t = add(add(add(cam.t, u, slide(a - top * back, b - bottom * back)), r, slide(c - wide * back, d - wide * back)), f, -back);
+  limit();
+  before.last = { eye: eyeOf(), az: cam.az, el: cam.el, z: state.z, w: innerWidth, h: innerHeight };
 }
 {
   const c = renderer.domElement, down = new Map();
   let held = null, gap = 0, moved = 0;
+  let wheel = null; // what the turning wheel zooms to, and how much of the turn is left
   const at = e => [e.clientX - innerWidth / 2, e.clientY - innerHeight / 2 + lift];
   const middle = () => { const v = [...down.values()]; return [(v[0][0] + v[1][0]) / 2, (v[0][1] + v[1][1]) / 2]; };
   c.addEventListener('contextmenu', e => e.preventDefault());
   c.addEventListener('pointerdown', e => {
+    wheel = null;
     c.setPointerCapture(e.pointerId);
     down.set(e.pointerId, at(e)); moved = 0;
     settle();
@@ -1017,7 +1068,15 @@ function zoom(x, y, k) {
   });
   const up = e => { down.delete(e.pointerId); };
   c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
-  c.addEventListener('wheel', e => { e.preventDefault(); zoom(...at(e), Math.exp(clamp(e.deltaY * (e.deltaMode ? 33 : 1), -240, 240) * 0.0016)); }, { passive: false });
+  c.addEventListener('wheel', e => { 
+    e.preventDefault();
+    const [x, y] = at(e);
+    if (!wheel || Math.hypot(x - wheel.x, y - wheel.y) > 2 || e.timeStamp - wheel.at > 400) wheel = { x, y, to: grip(x, y), left: wheel ? wheel.left : 0 };
+    // Faded layers are passed on the way, so there the aim moves on in time.
+    else if (state.fade) wheel.to = grip(x, y);
+    wheel.at = e.timeStamp;
+    wheel.left += clamp(e.deltaY * (e.deltaMode ? 33 : 1), -240, 240) * 0.0016;
+  }, { passive: false });
   c.addEventListener('dblclick', e => { cam.t = anchor(...at(e)); limit(); });
   const keys = new Set();
   addEventListener('keydown', e => {
@@ -1036,6 +1095,11 @@ function zoom(x, y, k) {
     const x = h('a', 'arrowleft') - h('d', 'arrowright'), y = h('w', 'arrowup') - h('s', 'arrowdown'), z = h('q') - h('e');
     if (x || y) pan(cam.t, x * v, y * v);
     if (z) zoom(0, 0, Math.exp(1.5 * s * z));
+    if (wheel?.left) { // spread over a few frames
+      const part = Math.abs(wheel.left) < 1e-3 ? wheel.left : wheel.left * (1 - Math.exp(-18 * s));
+      wheel.left -= part;
+      zoomTo(wheel.to, Math.exp(part));
+    }
     requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
@@ -1280,7 +1344,7 @@ function slider(label, min, max, step, get, set, fmt) {
   const p = $('panel');
   p.append(el('h1', { textContent: meta.title }), el('p', { textContent: `Cell ${meta.cell}, process stack ${tech.name}` }));
   p.append(slider('Z scale', 0, 1.7, 0.01, () => Math.log10(state.z), v => state.z = 10 ** v, v => '×' + (10 ** v).toFixed(1)));
-  p.append(slider('Explode', 0, 1.5, 0.02, () => explode, v => explode = v, v => v ? v.toFixed(2) : 'off'));
+  p.append(slider('Explode', 0, 1.5, 0.02, () => explode, v => { const was = zRange(); explode = v; stack(); followStack(was); }, v => v ? v.toFixed(2) : 'off'));
   p.lastChild.title = 'Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.';
   // Cross section controls, right below the title because they are the main tool.
   const pos = el('input', { type: 'range', min: 0, max: 1, step: 0.001, ariaLabel: 'Cut position' });
