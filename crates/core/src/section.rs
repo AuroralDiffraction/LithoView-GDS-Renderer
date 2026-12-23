@@ -560,6 +560,8 @@ mod tests {
             glass: None,
             sidewall_deg: angle,
             etch_depth_um: etch,
+            formula: None,
+            place: None,
         }
     }
 

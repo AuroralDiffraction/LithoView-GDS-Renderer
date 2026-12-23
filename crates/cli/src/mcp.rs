@@ -10,7 +10,7 @@ use std::io::{BufRead, Write};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Process-aware GDSII viewer. Call open_layout first. All coordinates are micrometres in layout space; z = 0 is the silicon surface. Layers have generic ids (nwell, poly, contact, li, met1, via1, met2, ...) and any common alias works (M1, MET1, OD, GatPoly). Active and implant layers are masks: the silicon is shown as regions computed from them (n_sd, p_sd, n_tap, p_tap, n_channel, p_channel, gate_oxide, pwell). For a process that is not built in, pass its Virtuoso layer map as `layermap`. Start with view_top, zoom with `region`, then use view_section or view_3d to see the vertical structure. Use query_region or view_section with data=true for exact numbers instead of reading them off a picture.";
+const INSTRUCTIONS: &str = "Process-aware GDSII viewer. Call open_layout first. All coordinates are micrometres in layout space; z = 0 is the silicon surface. Layers have generic ids (nwell, poly, contact, li, met1, via1, met2, ...) and any common alias works (M1, MET1, OD, GatPoly). Active and implant layers are masks: the silicon is shown as regions computed from them (n_sd, p_sd, n_tap, p_tap, n_channel, p_channel, gate_oxide, pwell). For a process that is not built in, pass its Virtuoso layer map as `layermap`; without one, layers are identified from their shapes, so check identify_layers. Start with view_top, zoom with `region`, then use view_section or view_3d to see the vertical structure. Use query_region or view_section with data=true for exact numbers instead of reading them off a picture.";
 
 fn tools() -> Value {
     let layers = json!({"type": "array", "items": {"type": "string"}, "description": "Show only these layers (ids, aliases, or patterns like met*)"});
@@ -38,6 +38,7 @@ fn tools() -> Value {
         tool("list_cells", "Cells with size and polygon counts, largest first.",
             json!({"filter": string("Case-insensitive substring"), "limit": int("Default 50")}), json!([]), true),
         tool("select_cell", "Make another cell the top of all views.", json!({"cell": string("Cell name")}), json!(["cell"]), false),
+        tool("identify_layers", "What each GDS layer is, going by its shapes: the best guess first, with how sure it is (low, medium, high) and why, next to what it is assigned to now. Correct an assignment with set_layers `map`.", json!({}), json!([]), true),
         tool("set_layers", "Change layer thickness (um; \"die\" sets the die thickness), visibility, colour, opacity or GDS assignment. Heights are recomputed from the process order, so layers can never be stacked wrongly. Returns the stack.",
             json!({"thickness": {"type": "object", "description": "{\"met1\": 0.5}"}, "visible": {"type": "object", "description": "{\"poly\": false}"},
                 "color": {"type": "object", "description": "{\"met1\": \"#3366ff\"}"}, "opacity": {"type": "object", "description": "0 to 1, used by translucent views: {\"met1\": 0.2}"}, "map": {"type": "object", "description": "{\"68/20\": \"met1\"}"}}), json!([]), false),
@@ -92,6 +93,7 @@ fn call(state: &mut Option<Session>, name: &str, a: &Value) -> Result<Vec<Value>
             s.set_cell(a["cell"].as_str().ok_or_else(|| anyhow!("cell is required"))?)?;
             vec![text(&s.info())]
         }
+        "identify_layers" => vec![text(&s.identified())],
         "set_layers" => vec![text(&ops::set_layers(s, a)?)],
         "view_top" => image(ops::top(s, a)?),
         "list_pins" => vec![text(&ops::pins(s)?)],

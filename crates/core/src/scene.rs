@@ -6,10 +6,11 @@
 
 use crate::gds::Library;
 use crate::geom::{point_in_poly, Pt, Rect, Xf};
-use crate::devices::{derive, Doping, CODES, DERIVED};
+use crate::devices::{derive, Doping, CODES, DERIVED, Effort, FULL};
 use crate::tech::{Kind, Part as Role, Solid, Tech, MAX_SOLIDS};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Polygons per chunk: the unit of culling, meshing and GPU upload.
@@ -121,7 +122,8 @@ pub struct Scene {
     /// larger side; 1 spreads them over that height. 0 is the real stack. Takes effect on
     /// [`restack`](Scene::restack).
     pub explode: f64,
-    pub cells: Vec<SCell>,
+    /// Shared, so that copies for background work cost no memory.
+    pub cells: Arc<Vec<SCell>>,
     pub top: usize,
     /// Bodies that are cuts (contacts and vias).
     pub cuts: u64,
@@ -134,8 +136,18 @@ impl Scene {
     /// Derives the device regions below `top` and prepares the result for rendering.
     /// `lib` is the file as drawn; the scene holds its own version of the hierarchy.
     pub fn build(lib: &Library, tech: Tech, top: usize) -> Scene {
-        let (lib, notes) = derive(lib, &tech, top);
+        Scene::build_until(lib, tech, top, &AtomicBool::new(false), FULL, None).expect("not stopped")
+    }
+
+    /// [`Scene::build`] that gives up soon after `stop` is set, and that leaves out device
+    /// regions if they take more than `max`. `frame`: see [`derive`].
+    pub fn build_until(lib: &Library, tech: Tech, top: usize, stop: &AtomicBool, max: Effort, frame: Option<Rect>) -> Option<Scene> {
+        let (mut lib, mut notes) = derive(lib, &tech, top, stop, max, frame);
+        if stop.load(Relaxed) {
+            return None;
+        }
         let top = lib.tops[0];
+        notes.extend(crate::custom::evaluate(&mut lib, &tech, top));
         let lib = Arc::new(lib);
         let has = |id: &str| lib.layer_counts().keys().any(|k| tech.lookup(*k).is_some_and(|l| tech.layers[l].id == id));
         let doping = Doping::of(&tech, has("nimplant"), has("pimplant"));
@@ -196,7 +208,7 @@ impl Scene {
             sc.insts = insts;
             sc.nodes = nodes;
         }
-        Scene { lib, tech, solids, explode: 0.0, cells, top, cuts, doping, notes }
+        Some(Scene { lib, tech, solids, explode: 0.0, cells: Arc::new(cells), top, cuts, doping, notes })
     }
 
     /// Applies new thicknesses. Geometry is stored without heights, so this is instant.

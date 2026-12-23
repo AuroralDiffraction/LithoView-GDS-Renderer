@@ -20,13 +20,36 @@ let explode = meta.explode || 0; // spread of the layers above the silicon, as a
 let layoutSize = 0; // set once the layout is read; until then nothing is exploded
 let solids = [];
 function thick(kind) { return Math.max(...tech.layers.filter(l => l.kind === kind).map(l => l.thickness), -Infinity); }
+const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
 function sti() { const t = thick('active'); return t > 0 ? t : 0.3; }
 // The group a layer rises with in the exploded view, or null where it stays.
 function liftOf(i) {
   const k = tech.layers[i].kind;
   if (k === 'well' || k === 'deep_well') return 'wells';
   if (k === 'diffusion' || k === 'channel' || k === 'gate_oxide' || k === 'poly') return 'devices';
+  if (k === 'custom') {
+    const a = anchorOf(i);
+    if (a < 0) return null;
+    const g = liftOf(a);
+    return g === null || (g.startsWith('layer') && tech.layers[i].place.side !== 'level') ? 'layer' + i : g;
+  }
   return ['metal', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
+}
+// Added layers sit above, level with or below another layer, or the silicon (-1).
+function anchorOf(i) {
+  const p = tech.layers[i].place;
+  return p && p.of !== 'silicon' ? tech.layers.findIndex(l => l.id === p.of && !flat(l.kind)) : -1;
+}
+// Room that added layers need above and below a layer, as Tech::room does.
+function room(id, t, depth = 0) {
+  let up = 0, down = 0;
+  if (depth <= 32) for (const l of tech.layers) {
+    if (l.kind !== 'custom' || !l.place || l.place.of !== id) continue;
+    const [a, b] = room(l.id, l.thickness, depth + 1);
+    if (l.place.side === 'above') up = Math.max(up, l.thickness + a);
+    else if (l.place.side === 'level') { up = Math.max(up, l.thickness + a - t); down = Math.max(down, b); } else down = Math.max(down, l.thickness + b);
+  }
+  return [up, down];
 }
 // Exploded, contacts and vias are faint grey connectors between the layers they join.
 const isConnector = i => ['contact', 'via'].includes(tech.layers[i].kind);
@@ -45,15 +68,20 @@ function stack() {
   const junction = Math.min(or(thick('diffusion'), 0.1), S * 0.9), channel = Math.min(or(thick('channel'), 0.02), junction * 0.9);
   const oxide = or(thick('gate_oxide'), tech.gate_oxide);
   const ptop = oxide + (poly >= 0 ? tech.layers[poly].thickness : 0);
-  let z = ptop, floor = 0, mim = null;
+  let z = ptop, floor = 0, mim = null, below = null;
+  // Added layers make the dielectric they lie in thick enough to hold them.
+  const above = l => l ? room(l.id, l.thickness)[0] : 0;
+  const under = i => { const m = tech.layers.slice(i).find(l => l.kind === 'metal'); return m ? room(m.id, m.thickness)[1] : 0; };
+  const hold = (top, base, need) => need > 1e-9 ? Math.max(top, base + need + 0.05) : top;
+  const body = (l, i, z0, z1, part = false) => {
+    const h = Math.max(z1 - z0, 0);
+    let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
+    if (!(sh > 0)) sh = h;
+    sh = Math.min(Math.max(sh, 0), h);
+    return { layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 };
+  };
   tech.layers.forEach((l, i) => {
-    const t = l.thickness, push = (z0, z1, part = false) => {
-      const h = Math.max(z1 - z0, 0);
-      let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
-      if (!(sh > 0)) sh = h;
-      sh = Math.min(Math.max(sh, 0), h);
-      out.push({ layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 });
-    };
+    const t = l.thickness, push = (z0, z1, part) => out.push(body(l, i, z0, z1, part));
     switch (l.kind) {
       case 'well': {
         // Below the isolation, then up to the junctions and up to the channels.
@@ -65,17 +93,30 @@ function stack() {
       case 'channel': push(-channel, 0); break;
       case 'gate_oxide': push(0, oxide); break;
       case 'poly': push(oxide, oxide + t); break;
-      case 'contact': push(0, ptop + t); if (poly >= 0) push(ptop, ptop + t); z = ptop + t; break;
-      case 'metal': push(z, z + t); z += t; floor = z; mim = null; break;
-      case 'mim': push(z + tech.mim_dielectric, z + tech.mim_dielectric + t); mim = z + tech.mim_dielectric + t; break;
+      case 'contact': {
+        const d = under(i), top = hold(hold(ptop + t, ptop, above(tech.layers[poly]) + d), 0, room('silicon', 0)[0] + d);
+        push(0, top); if (poly >= 0) push(ptop, top); z = top; break;
+      }
+      case 'metal': push(z, z + t); z += t; floor = z; mim = null; below = l; break;
+      case 'mim': push(z + tech.mim_dielectric, z + tech.mim_dielectric + t); mim = [z + tech.mim_dielectric + t, l]; break;
       case 'via': {
-        const top = Math.max(z + t, mim === null ? 0 : mim + 0.05);
-        push(floor, top); if (mim !== null) push(mim, top); z = top; break;
+        const d = under(i);
+        let top = hold(Math.max(z + t, mim ? mim[0] + 0.05 : 0), floor, above(below) + d);
+        if (mim) top = hold(top, mim[0], above(mim[1]) + d);
+        push(floor, top); if (mim) push(mim[0], top); z = top; break;
       }
       case 'pad': push(z, z + t); break;
       default: push(0, 0);
     }
   });
+  // Added layers follow once every anchor has its height, anchors first.
+  const todo = tech.layers.map((_, i) => i).filter(i => tech.layers[i].kind === 'custom');
+  while (todo.length) {
+    const [i] = todo.splice(Math.max(todo.findIndex(i => !todo.includes(anchorOf(i))), 0), 1), l = tech.layers[i], t = l.thickness;
+    const q = out.find(q => q.layer === anchorOf(i)), z0 = q ? q.z0 : 0, z1 = q ? q.z1 : 0, side = l.place?.side;
+    const a = side === 'level' ? z0 : side === 'below' ? z0 - t : z1;
+    out[out.findIndex(q => q.layer === i)] = body(l, i, a, a + t);
+  }
   // Exploded view: groups rise one gap above the last, as Tech::explode does: wells, then
   // the transistors (poly, oxide, channels, diffusion, taps) in one piece, then the back end.
   const spread = explode * layoutSize;
@@ -99,7 +140,6 @@ function stack() {
   solids = out;
 }
 stack();
-const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
 const shown = s => { const l = tech.layers[solids[s].layer]; return l.visible && !flat(l.kind); };
 const solidOf = id => solids.findIndex(s => tech.layers[s.layer].id === id);
 function zRange() {
@@ -918,12 +958,28 @@ function anchor(x, y) {
   const eye = eyeOf(), t = -eye[2] / r[2];
   return add(eye, r, r[2] < -1e-6 && t > 0 ? Math.min(t, cam.d * 3) : cam.d);
 }
-function limit(jumped = false) {
+// Corners of the box that holds the layout.
+function bounds() {
   const [z0, z1] = zRange();
-  cam.t[0] = clamp(cam.t[0], (B[0] - cx) * dbu, (B[2] - cx) * dbu);
-  cam.t[1] = clamp(cam.t[1], (B[1] - cy) * dbu, (B[3] - cy) * dbu);
-  cam.t[2] = clamp(cam.t[2], (z0 + tech.substrate) * state.z, Math.max(z1, 0) * state.z);
+  return [[(B[0] - cx) * dbu, (B[1] - cy) * dbu, (z0 + tech.substrate) * state.z], [(B[2] - cx) * dbu, (B[3] - cy) * dbu, Math.max(z1, 0) * state.z]];
+}
+function limit(jumped = false) {
   cam.el = clamp(cam.el, state.cut.on ? 2 : 10, 89.9);
+  const [lo, hi] = bounds();
+  if (cam.t.some((v, i) => v < lo[i] || v > hi[i])) {
+    // Sliding the centre along the line of sight leaves the picture as it is. Only when
+    // that line misses the layout does the camera have to move.
+    const eye = eyeOf(), { f } = basis();
+    let from = 1e-3, to = Infinity;
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(f[i]) > 1e-12) {
+        const a = (lo[i] - eye[i]) / f[i], b = (hi[i] - eye[i]) / f[i];
+        from = Math.max(from, Math.min(a, b)); to = Math.min(to, Math.max(a, b));
+      } else if (eye[i] < lo[i] || eye[i] > hi[i]) to = -Infinity;
+    }
+    if (from <= to) { cam.d = clamp(cam.d, from, to); cam.t = add(eye, f, cam.d); }
+    cam.t = cam.t.map((v, i) => clamp(v, lo[i], hi[i]));
+  }
   if (clip.length && keepSide(jumped)) section();
   moved = draw = true; raised = false;
 }
@@ -939,22 +995,57 @@ function pan(held, dx, dy) {
   cam.t = add(add(cam.t, [-r[1], r[0], 0], dy * k / slope), r, -dx * k);
   limit();
 }
-function zoom(x, y, k) {
+function zoom(x, y, k) { zoomTo(grip(x, y), k); }
+// The point a zoom at the cursor heads for. One turn of the wheel keeps it: what is under
+// the cursor can change from a wire to a layer far below it with every frame.
+function grip(x, y) {
+  settle(); limit();
+  // Beside the layout, its nearest part: heading for empty space would lose sight of it.
+  const r = rayAt(x, y), [lo, hi] = bounds();
+  return pick(r) || add(eyeOf(), r, cam.d).map((v, i) => clamp(v, lo[i], hi[i]));
+}
+function zoomTo(p, k) {
   // Far enough to see the whole die, back side included.
-  const p = anchor(x, y), eye = eyeOf(), z1 = zRange()[1], most = Math.max(size, z1 * state.z - dieBottom()) * 4 + 5;
+  const eye = eyeOf(), z1 = zRange()[1], most = Math.max(size, z1 * state.z - dieBottom()) * 4 + 5;
   const d = Math.max(Math.hypot(...add(p, eye, -1)), 1e-9);
   k = clamp(k * d, Math.min(0.3, d), Math.max(most, d * 0.9)) / d;
   cam.d = Math.max(cam.d * k, 1e-3);
   cam.t = add(add(p, add(eye, p, -1), k), basis().f, cam.d);
-  settle(); limit();
+  limit();
+}
+// Exploding keeps what stands on the visible part of the wafer in view, as Mover::follow_stack
+// does: the chip moves down as far as that takes, and away only when it no longer fits.
+let before = null; // view and heights before the layers were pulled apart, and the view that gave
+function followStack(was) {
+  const same = v => v.az === cam.az && v.el === cam.el && v.z === state.z && v.w === innerWidth && v.h === innerHeight && Math.hypot(...add(v.eye, eyeOf(), -1)) < 1e-6 * cam.d;
+  if (!before || !same(before.last)) before = { t: [...cam.t], d: cam.d, was };
+  cam.t = [...before.t]; cam.d = before.d;
+  const eye = eyeOf(), { r, u, f } = basis(), W = innerWidth / 2, H = innerHeight / 2, far = cam.d * 1e3;
+  const hits = [[-W, -H], [W, -H], [W, H], [-W, H]].map(q => {
+    const v = rayAt(...q), t = (cam.t[2] - eye[2]) / v[2];
+    return add(eye, v, v[2] < -1e-6 && t > 0 ? Math.min(t, far) : far);
+  });
+  const span = (i, a, b) => { const v = hits.map(p => p[i]), lo = Math.max(Math.min(...v), a), hi = Math.min(Math.max(...v), b); return lo <= hi ? [lo, hi] : [cam.t[i], cam.t[i]]; };
+  const xs = span(0, (B[0] - cx) * dbu, (B[2] - cx) * dbu), ys = span(1, (B[1] - cy) * dbu, (B[3] - cy) * dbu);
+  const beyond = (zs, side, t) => Math.max(...xs.flatMap(x => ys.flatMap(y => zs.map(z => { const v = add([x, y, z * state.z], eye, -1); return dot(v, side) - t * dot(v, f); }))));
+  const now = zRange(), need = (side, t) => beyond(now, side, t) - Math.max(beyond(before.was, side, t), 0);
+  const inset = px => tanHalf * Math.max(1 - px / H, 0.6), neg = v => v.map(q => -q);
+  const top = inset(44), bottom = inset(30), wide = tanHalf * W / H * 0.94;
+  const a = need(u, top), b = need(neg(u), bottom), c = need(r, wide), d = need(neg(r), wide);
+  const back = Math.max((a + b) / (top + bottom), (c + d) / (2 * wide), 0), slide = (a, b) => a > 0 ? a : b > 0 ? -b : 0;
+  cam.t = add(add(add(cam.t, u, slide(a - top * back, b - bottom * back)), r, slide(c - wide * back, d - wide * back)), f, -back);
+  limit();
+  before.last = { eye: eyeOf(), az: cam.az, el: cam.el, z: state.z, w: innerWidth, h: innerHeight };
 }
 {
   const c = renderer.domElement, down = new Map();
   let held = null, gap = 0, moved = 0;
+  let wheel = null; // what the turning wheel zooms to, and how much of the turn is left
   const at = e => [e.clientX - innerWidth / 2, e.clientY - innerHeight / 2 + lift];
   const middle = () => { const v = [...down.values()]; return [(v[0][0] + v[1][0]) / 2, (v[0][1] + v[1][1]) / 2]; };
   c.addEventListener('contextmenu', e => e.preventDefault());
   c.addEventListener('pointerdown', e => {
+    wheel = null;
     c.setPointerCapture(e.pointerId);
     down.set(e.pointerId, at(e)); moved = 0;
     settle();
@@ -977,7 +1068,15 @@ function zoom(x, y, k) {
   });
   const up = e => { down.delete(e.pointerId); };
   c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
-  c.addEventListener('wheel', e => { e.preventDefault(); zoom(...at(e), Math.exp(clamp(e.deltaY * (e.deltaMode ? 33 : 1), -240, 240) * 0.0016)); }, { passive: false });
+  c.addEventListener('wheel', e => { 
+    e.preventDefault();
+    const [x, y] = at(e);
+    if (!wheel || Math.hypot(x - wheel.x, y - wheel.y) > 2 || e.timeStamp - wheel.at > 400) wheel = { x, y, to: grip(x, y), left: wheel ? wheel.left : 0 };
+    // Faded layers are passed on the way, so there the aim moves on in time.
+    else if (state.fade) wheel.to = grip(x, y);
+    wheel.at = e.timeStamp;
+    wheel.left += clamp(e.deltaY * (e.deltaMode ? 33 : 1), -240, 240) * 0.0016;
+  }, { passive: false });
   c.addEventListener('dblclick', e => { cam.t = anchor(...at(e)); limit(); });
   const keys = new Set();
   addEventListener('keydown', e => {
@@ -996,6 +1095,11 @@ function zoom(x, y, k) {
     const x = h('a', 'arrowleft') - h('d', 'arrowright'), y = h('w', 'arrowup') - h('s', 'arrowdown'), z = h('q') - h('e');
     if (x || y) pan(cam.t, x * v, y * v);
     if (z) zoom(0, 0, Math.exp(1.5 * s * z));
+    if (wheel?.left) { // spread over a few frames
+      const part = Math.abs(wheel.left) < 1e-3 ? wheel.left : wheel.left * (1 - Math.exp(-18 * s));
+      wheel.left -= part;
+      zoomTo(wheel.to, Math.exp(part));
+    }
     requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
@@ -1240,7 +1344,7 @@ function slider(label, min, max, step, get, set, fmt) {
   const p = $('panel');
   p.append(el('h1', { textContent: meta.title }), el('p', { textContent: `Cell ${meta.cell}, process stack ${tech.name}` }));
   p.append(slider('Z scale', 0, 1.7, 0.01, () => Math.log10(state.z), v => state.z = 10 ** v, v => '×' + (10 ** v).toFixed(1)));
-  p.append(slider('Explode', 0, 1.5, 0.02, () => explode, v => explode = v, v => v ? v.toFixed(2) : 'off'));
+  p.append(slider('Explode', 0, 1.5, 0.02, () => explode, v => { const was = zRange(); explode = v; stack(); followStack(was); }, v => v ? v.toFixed(2) : 'off'));
   p.lastChild.title = 'Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.';
   // Cross section controls, right below the title because they are the main tool.
   const pos = el('input', { type: 'range', min: 0, max: 1, step: 0.001, ariaLabel: 'Cut position' });

@@ -108,6 +108,11 @@ enum Cmd {
         #[command(flatten)]
         src: Source,
     },
+    /// Say what each GDS layer is, going by its shapes, with the next best guesses
+    Identify {
+        #[command(flatten)]
+        src: Source,
+    },
     /// List cells, largest first
     Cells {
         #[command(flatten)]
@@ -374,6 +379,20 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{i}");
             } else {
                 print_info(&i);
+            }
+        }
+        Cmd::Identify { src } => {
+            let i = src.open()?.identified();
+            if cli.json {
+                println!("{i}");
+            } else {
+                println!("{:<10} {:<10} {:<10} {:<7} {:<22} reason", "gds", "assigned", "guess", "", "or");
+                for l in i["layers"].as_array().unwrap() {
+                    let id = |v: &Value| v.as_str().unwrap_or("-").to_string();
+                    let p = l["guesses"].as_array().unwrap();
+                    let other: Vec<String> = p[1..].iter().map(|p| id(&p["id"])).filter(|p| p != "-").collect();
+                    println!("{:<10} {:<10} {:<10} {:<7} {:<22} {}", id(&l["gds"]), id(&l["assigned"]), id(&p[0]["id"]), id(&p[0]["sure"]), other.join(" "), id(&p[0]["why"]));
+                }
             }
         }
         Cmd::Cells { src, filter, limit } => {

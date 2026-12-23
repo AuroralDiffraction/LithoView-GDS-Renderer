@@ -2,27 +2,30 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cells;
 mod gpu;
+mod mapper;
 mod shotgpu;
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use glam::DVec3;
 use gpu::{Frame3, Gpu, Pane};
+use mapper::{swatch, used_colors, Ask, Mapper};
 use litho_core::blocks::Block;
 use litho_core::nets::Netlist;
 use litho_core::cpu2d::{self, Opts2d};
 use litho_core::cpu3d::{self, Opts3d};
 use litho_core::export::{write_model, Instancing, ModelOpts};
-use litho_core::gds::LayerKey;
 use litho_core::geom::Rect;
 use litho_core::html;
 use litho_core::image::{length_label, nice};
 use litho_core::pick::{Look, Mover};
 use litho_core::section::{self, Section, SectionOpts, OXIDE, SILICON, STI};
-use litho_core::session::{OpenOpts, Session};
+use litho_core::session::{OpenOpts, Origin, Session};
 use litho_core::tech::Kind;
 use litho_core::walk::{Camera, View2};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
@@ -31,6 +34,89 @@ const CUT: Color32 = Color32::from_rgb(255, 214, 64);
 /// Outline of the block under the pointer.
 const BLOCK: Color32 = Color32::from_rgb(110, 200, 255);
 const VIEW3: Color32 = Color32::from_rgb(96, 170, 255);
+
+/// Errors of the graphics card, picked up by the next frame. Left alone, wgpu would end the
+/// program at the first one.
+static GPU_ERRORS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+
+/// Notes when the memory is full. Rust then ends the program at once, without a panic.
+struct Memory;
+
+#[global_allocator]
+static MEMORY: Memory = Memory;
+
+impl Memory {
+    #[cold]
+    fn full(size: usize) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // Writing the report needs some memory itself, which may fail again.
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            report(&format!("Out of memory: no room for {size} more bytes\n{}", std::backtrace::Backtrace::force_capture()));
+        }
+    }
+}
+
+// SAFETY: everything is passed on to the system's allocator.
+unsafe impl std::alloc::GlobalAlloc for Memory {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() {
+            Memory::full(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if p.is_null() {
+            Memory::full(l.size());
+        }
+        p
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+        let p = unsafe { std::alloc::System.realloc(p, l, size) };
+        if p.is_null() {
+            Memory::full(size);
+        }
+        p
+    }
+}
+
+/// Where the reason for a crash is written.
+fn crash_file() -> PathBuf {
+    std::env::temp_dir().join("lithoview-crash.txt")
+}
+
+/// Adds a report to [`crash_file`].
+fn report(text: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crash_file()) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "LithoView {} at {t} (seconds since 1970)\n{text}\n", env!("CARGO_PKG_VERSION"));
+    }
+}
+
+/// The program has no console, so say why it ends: in a file and, unless it runs from a
+/// script, in a message.
+fn explain_crashes(quiet: bool) {
+    let main = std::thread::current().id();
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        before(p);
+        report(&format!("{p}\n{}", std::backtrace::Backtrace::force_capture()));
+        // Background work that fails is reported where its result is awaited.
+        if !quiet && std::thread::current().id() == main {
+            let text = format!("LithoView has to close because of an error:\n\n{p}\n\nDetails are in {}", crash_file().display());
+            // From another thread, as this one may be in the middle of a window message.
+            let _ = std::thread::spawn(move || {
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("LithoView").set_description(text).show();
+            })
+            .join();
+        }
+    }));
+}
 
 fn main() -> eframe::Result {
     let mut file = None;
@@ -53,6 +139,7 @@ fn main() -> eframe::Result {
             _ => file = Some(PathBuf::from(a)),
         }
     }
+    explain_crashes(shot.is_some());
     let mut opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1480.0, 920.0]).with_min_inner_size([760.0, 480.0]).with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
@@ -74,6 +161,14 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             let rs = cc.wgpu_render_state.as_ref().ok_or("this program needs a GPU that supports wgpu")?;
+            rs.device.on_uncaptured_error(std::sync::Arc::new(|e: egui_wgpu::wgpu::Error| {
+                if let Ok(mut l) = GPU_ERRORS.lock() {
+                    // One failure makes many others follow.
+                    if l.len() < 20 {
+                        l.push(e.to_string());
+                    }
+                }
+            }));
             let gpu = Gpu::new(rs);
             let (p2, p3) = (gpu.pane(rs), gpu.pane(rs));
             let mut app = App {
@@ -89,9 +184,10 @@ fn main() -> eframe::Result {
                 frames: 0,
                 start: demo_view,
                 translucent,
-                cell_filter: String::new(),
                 play,
                 map: None,
+                applying: None,
+                waiting: None,
                 masks_open: false,
             };
             if let Some(f) = file {
@@ -237,7 +333,11 @@ struct Doc {
     hover3: (String, Vec<Block>, Option<usize>),
     /// Nets of the viewed cell, the job finding them, and what they were found for.
     nets: Option<std::sync::Arc<Netlist>>,
-    nets_job: Option<Receiver<Netlist>>,
+    nets_job: Option<Receiver<anyhow::Result<Netlist>>>,
+    /// Ends the net search when it is no longer wanted.
+    nets_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Why there are no nets.
+    nets_off: Option<String>,
     nets_key: String,
     /// Conductor shape under the pointer in the top view.
     wire: Option<usize>,
@@ -245,14 +345,19 @@ struct Doc {
     net: Option<(u32, Vec<(u16, u32, Vec<[f64; 2]>)>)>,
     /// Cells opened from a block, to go back up: the parent of the viewed cell is last.
     trail: Vec<String>,
+    /// The hierarchy for the cell menu, made when it is first shown.
+    tree: Option<cells::CellTree>,
     /// Realistic die shot in the 3D pane.
     realistic: bool,
     real: Option<Real>,
     /// The material maps being made in the background.
     real_job: Option<std::sync::mpsc::Receiver<Real>>,
+    /// The cell and the stack that the die shot was made for.
+    real_key: (usize, String),
+    real_failed: bool,
     /// Colour palette in use, by its short name, and the stack's own colours to go back to.
     palette: &'static str,
-    pdk_colors: Vec<String>,
+    pdk_colors: HashMap<String, String>,
     s: Session,
     /// Top view: centre in dbu and scale in pixels per dbu.
     center: (f64, f64),
@@ -280,6 +385,11 @@ struct Doc {
     flat: f64,
     /// Point of the model that the current drag in the 3D view holds on to.
     held: Option<glam::DVec3>,
+    /// What the turning wheel zooms to: cursor, point, its distance at first, time of the
+    /// last turn.
+    grip: Option<(Pos2, glam::DVec3, f64, f64)>,
+    /// View and height range before the layers were pulled apart, and the view that gave.
+    unexploded: Option<(Camera, (f64, f64), Camera)>,
     /// Cut plane of the last 3D frame, with the kept side on its left.
     plane: Option<[(f64, f64); 2]>,
     /// The 3D view was sent to another place since the last frame.
@@ -291,37 +401,6 @@ struct Doc {
     mini: Option<(String, egui::TextureHandle)>,
     /// Size of the top view in points.
     pane: (f64, f64),
-}
-
-/// Editable layer assignment.
-struct MapEditor {
-    rows: Vec<(LayerKey, String, usize, Option<String>)>,
-    choices: Vec<(String, String)>,
-    filter: String,
-}
-
-impl MapEditor {
-    fn new(s: &Session) -> MapEditor {
-        let t = &s.scene.tech;
-        let rows = s
-            .lib
-            .layer_counts()
-            .into_iter()
-            .map(|(k, n)| {
-                let name = s.names.iter().find(|e| e.key == k).map(|e| e.label()).unwrap_or_default();
-                let id = t.lookup(k).map(|i| &t.layers[i]).filter(|l| l.kind != Kind::Marker).map(|l| l.id.clone());
-                (k, name, n, id)
-            })
-            .collect();
-        let mut choices: Vec<(String, String)> = t.layers.iter().filter(|l| l.kind != Kind::Marker && !l.kind.derived()).map(|l| (l.id.clone(), l.name.clone())).collect();
-        let more = litho_core::Tech::generic(12, true, true);
-        for l in more.layers.iter().filter(|l| !l.kind.derived()) {
-            if !choices.iter().any(|c| c.0 == l.id) {
-                choices.push((l.id.clone(), l.name.clone()));
-            }
-        }
-        MapEditor { rows, choices, filter: String::new() }
-    }
 }
 
 struct App {
@@ -338,14 +417,22 @@ struct App {
     start: Option<[f64; 4]>,
     /// First document opens in translucent mode.
     translucent: bool,
-    cell_filter: String,
     play: Option<Play>,
-    map: Option<MapEditor>,
+    map: Option<Mapper>,
+    applying: Option<std::sync::mpsc::Receiver<anyhow::Result<Session>>>,
+    /// Layer map or stack that was dropped before any layout.
+    waiting: Option<OpenOpts>,
     masks_open: bool,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
+}
+
+impl Drop for Doc {
+    fn drop(&mut self) {
+        self.nets_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl Doc {
@@ -366,18 +453,24 @@ impl Doc {
         let key = format!("{} {}", sc.top, sc.tech.layers.iter().map(|l| l.gds.join(",")).collect::<Vec<_>>().join(";"));
         if key != self.nets_key {
             self.nets_key = key;
-            (self.nets, self.net, self.wire) = (None, None, None);
+            (self.nets, self.net, self.wire, self.nets_off) = (None, None, None, None);
+            self.nets_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.nets_stop = Default::default();
+            let stop = self.nets_stop.clone();
             let (tx, rx) = channel();
             let sc = sc.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(sc.nets());
+                let _ = tx.send(sc.nets_until(&stop));
             });
             self.nets_job = Some(rx);
         }
         if let Some(rx) = &self.nets_job {
             match rx.try_recv() {
                 Ok(n) => {
-                    self.nets = Some(std::sync::Arc::new(n));
+                    match n {
+                        Ok(n) => self.nets = Some(std::sync::Arc::new(n)),
+                        Err(e) => self.nets_off = Some(e.to_string()),
+                    }
                     self.nets_job = None;
                     ctx.request_repaint();
                 }
@@ -477,15 +570,20 @@ impl Doc {
             hover3: (String::new(), vec![], None),
             nets: None,
             nets_job: None,
+            nets_stop: Default::default(),
+            nets_off: None,
             nets_key: String::new(),
             wire: None,
             net: None,
             trail: vec![],
+            tree: None,
             realistic: false,
             real: None,
             real_job: None,
+            real_key: (usize::MAX, String::new()),
+            real_failed: false,
             palette: "pdk",
-            pdk_colors: s.scene.tech.layers.iter().map(|l| l.color.clone()).collect(),
+            pdk_colors: s.scene.tech.layers.iter().map(|l| (l.id.clone(), l.color.clone())).collect(),
             center: e.center(),
             scale: 1.0,
             cam,
@@ -506,6 +604,8 @@ impl Doc {
             fitted3: false,
             flat: s.flat_polys(),
             held: None,
+            grip: None,
+            unexploded: None,
             plane: None,
             jumped: false,
             look: Look { fade: true, trench: true },
@@ -564,6 +664,25 @@ impl App {
         self.status = format!("Opening {} ...", path.display());
         self.run(ctx, move || Done::Opened(Box::new(Session::open(path, &o))));
     }
+    /// Opens a layout, with the layer map or stack that was dropped before it.
+    fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let o = self.waiting.take().unwrap_or_default();
+        self.load(path, o, ctx);
+    }
+    /// Reads the open layout with another layer map or stack. Added layers stay.
+    fn reread(&mut self, mut o: OpenOpts, ctx: &egui::Context) {
+        let Some(d) = &self.doc else { return };
+        let (path, lib) = (d.s.path.clone(), (*d.s.lib).clone());
+        let added: Vec<_> = d.s.scene.tech.layers.iter().filter(|l| l.formula.is_some()).cloned().collect();
+        o.cell = Some(lib.cells[d.s.top].name.clone());
+        self.status = "Reading the layers ...".into();
+        self.run(ctx, move || {
+            Done::Opened(Box::new(Session::from_library(path, lib, &o).and_then(|mut s| {
+                s.keep_added(added)?;
+                Ok(s)
+            })))
+        });
+    }
     /// Runs slow work in the background and wakes the interface when it finishes.
     fn run(&mut self, ctx: &egui::Context, f: impl FnOnce() -> Done + Send + 'static) {
         let (tx, rx) = channel();
@@ -605,7 +724,9 @@ impl App {
                         d.cam = Camera::fit(&q.scale(k), (-0.5, 3.0), 20.0, 30.0, 1.0, 1.4);
                     }
                     // Without a matching process, the first step is to say what the layers are.
-                    self.map = (d.s.recognised < 0.3).then(|| MapEditor::new(&d.s));
+                    // Show what was made of an unknown file, or of a layer map, before it is used.
+                    let check = matches!(d.s.origin, Origin::Shapes | Origin::Unknown | Origin::Names);
+                    self.map = check.then(|| Mapper::new(&d.s));
                     self.doc = Some(d);
                 }
                 Err(e) => self.error = Some(format!("{e:#}")),
@@ -781,7 +902,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open…").clicked() {
                 if let Some(p) = rfd::FileDialog::new().add_filter("GDSII layout", &["gds", "gds2", "gdsii", "gz"]).pick_file() {
-                    self.load(p, OpenOpts::default(), &ctx);
+                    self.open(p, &ctx);
                 }
             }
             ui.menu_button("Examples", |ui| {
@@ -865,12 +986,8 @@ impl App {
         for (slug, title) in litho_core::palette::PALETTES {
             if ui.selectable_label(d.palette == slug, title).clicked() {
                 let t = &mut d.s.scene.tech;
-                // After a layer map or another stack, the layers are different ones.
-                if d.pdk_colors.len() != t.layers.len() {
-                    d.pdk_colors = t.layers.iter().map(|l| l.color.clone()).collect();
-                }
-                for (l, c) in t.layers.iter_mut().zip(&d.pdk_colors) {
-                    l.color = c.clone();
+                for l in &mut t.layers {
+                    l.color = d.pdk_colors.entry(l.id.clone()).or_insert_with(|| l.color.clone()).clone();
                 }
                 if let Err(e) = litho_core::palette::apply(t, slug) {
                     self.error = Some(format!("{e:#}"));
@@ -885,7 +1002,6 @@ impl App {
 
     fn process_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(d) = &self.doc else { return };
-        let path = d.s.path.clone();
         let mut load = None;
         for n in ["sky130", "gf180mcu", "ihp-sg13g2"] {
             if ui.selectable_label(d.s.scene.tech.name == n, n).clicked() {
@@ -907,9 +1023,9 @@ impl App {
                 load = Some(OpenOpts { layermap: Some(p), ..Default::default() });
             }
         }
-        if ui.button("Edit layer assignment…").clicked() {
+        if ui.button("Layer mapper…").on_hover_text("Which GDS layer is what, and layers of your own").clicked() {
             ui.close();
-            self.map = Some(MapEditor::new(&d.s));
+            self.map = Some(Mapper::new(&d.s));
         }
         if ui.button("Save stack…").clicked() {
             ui.close();
@@ -923,37 +1039,18 @@ impl App {
         }
         if let Some(o) = load {
             ui.close();
-            self.load(path, o, ctx);
+            self.reread(o, ctx);
         }
     }
 
     fn cell_menu(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &mut self.doc else { return };
-        let name = d.s.lib.cells[d.s.top].name.clone();
-        let mut pick = None;
-        let filter = &mut self.cell_filter;
-        egui::ComboBox::from_id_salt("cell")
-            .selected_text(name)
-            .width(240.0)
-            .height(420.0)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show_ui(ui, |ui| {
-                ui.add(egui::TextEdit::singleline(filter).hint_text("Filter cells"));
-                let c = d.s.cells(filter, 200);
-                for x in c["cells"].as_array().into_iter().flatten() {
-                    let n = x["name"].as_str().unwrap_or("");
-                    if ui.selectable_label(false, n).clicked() {
-                        pick = Some(n.to_string());
-                    }
-                }
-                if c["total"].as_u64() > Some(200) {
-                    ui.weak("Type to narrow the list");
-                }
-            });
-        if let Some(n) = pick {
+        let tree = d.tree.get_or_insert_with(|| cells::CellTree::new(&d.s.lib));
+        if let Some((name, above)) = tree.menu(ui, &d.s.lib, d.s.top, &d.trail) {
             egui::Popup::close_all(ui.ctx());
-            d.trail.clear();
-            self.open_cell(&n);
+            // Up leads back through the hierarchy.
+            d.trail = above;
+            self.open_cell(&name);
         }
     }
 
@@ -1106,81 +1203,70 @@ impl App {
         });
     }
 
-    /// Table of all GDS layers in the file and the generic layers they stand for.
+    /// The layer mapper, while it is open.
     fn map_window(&mut self, ctx: &egui::Context) {
         let (Some(m), Some(d)) = (&mut self.map, &mut self.doc) else {
             return;
         };
-        let (mut open, mut apply, mut load) = (true, false, false);
-        egui::Window::new("Layer assignment").open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
-            ui.label("Tell LithoView which mask each GDS layer is. Device regions, the p-well and all heights follow from that.");
-            ui.horizontal(|ui| {
-                if ui.button("Load layer map…").on_hover_text("Cadence Virtuoso stream map or technology file, Innovus map, or KLayout .lyp").clicked() {
-                    load = true;
+        match m.show(self.applying.is_some(), ctx) {
+            Ask::Nothing => {}
+            Ask::Close => (self.map, self.applying) = (None, None),
+            Ask::LoadMap => self.ask_map(ctx),
+            Ask::Apply(t) => match d.s.with_tech(*t) {
+                Ok(work) => {
+                    let (tx, rx) = channel();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+                        let _ = tx.send(r.unwrap_or_else(|_| Err(anyhow::anyhow!("the layers could not be applied"))));
+                        ctx.request_repaint();
+                    });
+                    self.applying = Some(rx);
                 }
-                ui.add(egui::TextEdit::singleline(&mut m.filter).hint_text("Filter").desired_width(140.0));
-                ui.weak(format!("{} of {} layers assigned", m.rows.iter().filter(|r| r.3.is_some()).count(), m.rows.len()));
-            });
-            ui.separator();
-            let h = (ui.available_height() - 40.0).max(120.0);
-            egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-                egui::Grid::new("map").num_columns(4).striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
-                    for t in ["GDS", "Name", "Shapes", "Generic layer"] {
-                        ui.strong(t);
-                    }
-                    ui.end_row();
-                    let f = m.filter.to_lowercase();
-                    for (k, name, n, id) in &mut m.rows {
-                        if !format!("{}/{} {name} {}", k.0, k.1, id.as_deref().unwrap_or("")).to_lowercase().contains(&f) {
-                            continue;
+                Err(e) => self.error = Some(format!("{e:#}")),
+            },
+        }
+    }
+    /// Takes over the layers once the main views are ready for them.
+    fn poll_applied(&mut self) {
+        let Some(rx) = &self.applying else { return };
+        let r = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("the layers could not be applied")),
+            Ok(r) => r,
+        };
+        self.applying = None;
+        let Some(d) = &mut self.doc else { return };
+        match r {
+                // Another file or cell was opened, or the window closed, in the meantime.
+                Ok(s) if self.map.is_none() || s.top != d.s.top || !std::sync::Arc::ptr_eq(&s.lib, &d.s.lib) => {}
+                Ok(s) => {
+                    d.s = s;
+                    for l in &d.s.scene.tech.layers {
+                        if d.palette == "pdk" || l.formula.is_some() {
+                            d.pdk_colors.insert(l.id.clone(), l.color.clone());
                         }
-                        ui.monospace(format!("{}/{}", k.0, k.1));
-                        ui.label(name.as_str());
-                        ui.label(count(*n as f64));
-                        let now = id.as_ref().and_then(|i| m.choices.iter().find(|c| c.0 == *i)).map_or("Not in the stack", |c| &c.1);
-                        egui::ComboBox::from_id_salt(*k).width(210.0).height(360.0).selected_text(now).show_ui(ui, |ui| {
-                            ui.selectable_value(id, None, "Not in the stack");
-                            for (i, n) in &m.choices {
-                                ui.selectable_value(id, Some(i.clone()), n);
-                            }
-                        });
-                        ui.end_row();
                     }
-                });
-            });
-            ui.separator();
-            if ui.button("Apply").clicked() {
-                apply = true;
-            }
-        });
-        if load {
-            self.ask_map(ctx);
-        } else if apply {
-            let rows: Vec<_> = m.rows.iter().map(|r| (r.0, r.3.clone())).collect();
-            match d.s.remap(&rows) {
-                Ok(()) => {
                     self.map = None;
-                    self.status = format!("{:.0}% of the shapes are in the stack", d.s.recognised * 100.0);
+                    let mut n = vec![format!("{:.0}% of the shapes are in the stack", d.s.recognised * 100.0)];
+                    n.extend(d.s.notes.iter().cloned());
+                    self.status = n.join("; ");
                     self.refresh();
                 }
                 Err(e) => self.error = Some(format!("{e:#}")),
-            }
-        } else if !open {
-            self.map = None;
         }
     }
     fn ask_map(&mut self, ctx: &egui::Context) {
         let dlg = rfd::FileDialog::new().add_filter("All files", &["*"]).add_filter("Layer map", &["layermap", "map", "tf", "lyp", "txt"]);
-        if let (Some(p), Some(d)) = (dlg.pick_file(), &self.doc) {
-            let gds = d.s.path.clone();
-            self.load(gds, OpenOpts { layermap: Some(p), ..Default::default() }, ctx);
+        if let Some(p) = dlg.pick_file() {
+            self.reread(OpenOpts { layermap: Some(p), ..Default::default() }, ctx);
         }
     }
 
     fn layers(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &mut self.doc else { return };
         ui.horizontal(|ui| {
-            ui.strong(format!("Layers ({})", d.s.scene.tech.name));
+            let title = format!("Layers ({})", d.s.scene.tech.name);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("None").clicked() {
                     d.s.scene.tech.layers.iter_mut().for_each(|l| l.visible = false);
@@ -1207,18 +1293,26 @@ impl App {
                 })
                 .response
                 .on_hover_text("Sidewall angles of all layers");
+                if ui.small_button("+ Layer").on_hover_text("Add a layer computed from others").clicked() {
+                    let mut m = Mapper::new(&d.s);
+                    m.add();
+                    self.map = Some(m);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate()).on_hover_text(&title));
             });
         });
         ui.separator();
         let used = d.s.scene.top_cell().mask;
         let mut present = vec![false; d.s.scene.tech.layers.len()];
         for (i, s) in d.s.scene.solids.iter().enumerate() {
-            present[s.layer] |= used >> i & 1 == 1;
+            present[s.layer] |= used >> i & 1 == 1 || d.s.scene.tech.layers[s.layer].formula.is_some();
         }
         let ids: Vec<(String, String)> = d.s.scene.tech.layers.iter().filter(|l| l.kind != Kind::Marker && !l.kind.derived()).map(|l| (l.id.clone(), l.name.clone())).collect();
         let mut assign: Option<(String, String)> = None;
         let mut restack = None;
         let mut solo = None;
+        let mut edit: Option<String> = None;
+        let used_col = used_colors(&d.s.scene.tech);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let n = d.s.scene.tech.layers.len();
             let show = d.show_unmapped;
@@ -1226,6 +1320,10 @@ impl App {
             let order: Vec<usize> = (0..n)
                 .rev()
                 .filter(|&i| !d.s.scene.tech.layers[i].kind.flat())
+                .chain((0..n).rev().filter(|&i| {
+                    let l = &d.s.scene.tech.layers[i];
+                    l.kind == Kind::Marker && l.formula.is_some()
+                }))
                 .chain((0..n).rev().filter(|&i| matches!(d.s.scene.tech.layers[i].kind, Kind::Active | Kind::Implant)))
                 .collect();
             let mut section = "";
@@ -1243,12 +1341,15 @@ impl App {
                     Kind::Diffusion | Kind::Channel => "Device regions",
                     Kind::Well | Kind::DeepWell => "Wells",
                     Kind::Active | Kind::Implant => "Masks (top view only)",
+                    Kind::Marker => "Added (top view only)",
+                    // An added layer stays with its neighbours.
+                    Kind::Custom if !section.is_empty() => section,
                     _ => "Interconnect",
                 };
                 if s != section {
                     section = s;
                     ui.add_space(4.0);
-                    if l.kind.flat() {
+                    if matches!(l.kind, Kind::Active | Kind::Implant) {
                         let t = if self.masks_open { "–" } else { "+" };
                         if ui.selectable_label(false, egui::RichText::new(format!("{t} {s}")).weak()).clicked() {
                             self.masks_open = !self.masks_open;
@@ -1268,23 +1369,25 @@ impl App {
                         });
                     }
                 }
-                if l.kind.flat() && !self.masks_open {
+                if matches!(l.kind, Kind::Active | Kind::Implant) && !self.masks_open {
                     continue;
                 }
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut l.visible, "");
                     let mut c = litho_core::tech::parse_color(&l.color).unwrap_or([128; 3]);
-                    ui.spacing_mut().interact_size.x = 22.0;
-                    if ui.color_edit_button_srgb(&mut c).changed() {
-                        l.color = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+                    if swatch(ui, i, &mut c, &used_col) {
+                        l.color = litho_core::palette::hex(c);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !l.kind.flat() && sidewall_menu(ui, l) {
                             restack = Some(i);
                         }
+                        if l.formula.is_some() && ui.small_button("Edit").on_hover_text("Formula, position, colour").clicked() {
+                            edit = Some(l.id.clone());
+                        }
                         if glass && !l.kind.flat() {
                             percent(ui, l.glass.get_or_insert(l.kind.glass()));
-                        } else if l.kind != Kind::Implant {
+                        } else if !matches!(l.kind, Kind::Implant | Kind::Marker) {
                             let dv = egui::DragValue::new(&mut l.thickness).range(0.001..=100.0).speed(0.005).max_decimals(4).suffix(" µm");
                             let tip = match l.kind {
                                 Kind::Active => "Depth of the trench isolation around active silicon",
@@ -1299,7 +1402,9 @@ impl App {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             let t = egui::Label::new(&l.name).truncate().sense(Sense::click());
-                            let from = if l.kind.derived() || l.gds.is_empty() {
+                            let from = if let Some(f) = &l.formula {
+                                f.to_string()
+                            } else if l.kind.derived() || l.gds.is_empty() {
                                 "computed from the masks".into()
                             } else {
                                 format!("GDS {}", l.gds.join(", "))
@@ -1312,14 +1417,14 @@ impl App {
                     });
                 });
             }
-            let k = d.s.scene.tech.layers.iter().enumerate().filter(|(i, l)| present[*i] && l.kind == Kind::Marker).count();
+            let k = d.s.scene.tech.layers.iter().enumerate().filter(|(i, l)| present[*i] && l.kind == Kind::Marker && l.formula.is_none()).count();
             if k > 0 {
                 ui.separator();
                 ui.checkbox(&mut d.show_unmapped, format!("{k} layers outside the stack"))
                     .on_hover_text("Drawn in the top view only. Assign one to a generic layer to place it in the stack.");
                 for i in (0..n).filter(|_| show) {
                     let l = &mut d.s.scene.tech.layers[i];
-                    if !present[i] || l.kind != Kind::Marker {
+                    if !present[i] || l.kind != Kind::Marker || l.formula.is_some() {
                         continue;
                     }
                     ui.horizontal(|ui| {
@@ -1338,6 +1443,11 @@ impl App {
                 }
             }
         });
+        if let Some(id) = edit {
+            let mut m = Mapper::new(&d.s);
+            m.edit(&id);
+            self.map = Some(m);
+        }
         if let Some(i) = solo {
             for (j, l) in d.s.scene.tech.layers.iter_mut().enumerate() {
                 l.visible = i == j;
@@ -1602,29 +1712,8 @@ impl App {
         let sc = &d.s.scene;
         let (lo, hi) = heights(d.window.1 - d.window.0, d.zmid);
         let s = &d.section;
-        let x = |t: f64| rect.left() + (t / s.length.max(1e-9) * w) as f32;
         let y = |z: f64| rect.bottom() - ((z - lo) / (hi - lo) * rect.height() as f64) as f32;
-        let fill = |t0, t1, z0, z1, c: Color32| {
-            paint.rect_filled(egui::Rect::from_min_max(Pos2::new(x(t0), y(z1)), Pos2::new(x(t1).max(x(t0) + 0.5), y(z0))), 0.0, c);
-        };
-        let trap = |b: &litho_core::section::Slab, c: Color32| {
-            paint.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(x(b.t0), y(b.z0)),
-                    Pos2::new(x(b.t1).max(x(b.t0) + 0.5), y(b.z0)),
-                    Pos2::new(x(b.t1_top).max(x(b.t0_top) + 0.5), y(b.z1)),
-                    Pos2::new(x(b.t0_top), y(b.z1)),
-                ],
-                c,
-                egui::Stroke::NONE,
-            ));
-        };
-        paint.rect_filled(rect, 0.0, rgb(litho_core::image::mix(BG, OXIDE, 0.22)));
-        fill(0.0, s.length, lo, 0.0f64.min(hi), rgb(STI));
-        fill(0.0, s.length, lo, (-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
-        for b in &s.slabs {
-            trap(b, rgb(sc.rgb3(sc.solids[b.solid].layer)));
-        }
+        paint_section(&paint, rect, sc, s, (lo, hi), |l| sc.rgb3(l));
         // Height ticks
         let step = nice((hi - lo) / 5.0);
         let mut z = (lo / step).ceil() * step;
@@ -1661,7 +1750,7 @@ impl App {
         if d.realistic {
             // The GPU pane is not drawn; the die shot is pending while its maps are made.
             real_view(d, ui, rect, &resp, rs);
-            self.p3.pending = d.real.is_none();
+            self.p3.pending = d.real_job.is_some();
             return;
         }
         let dbu = d.s.scene.dbu();
@@ -1699,8 +1788,19 @@ impl App {
             if let Some(p) = resp.hover_pos() {
                 let z = ui.input(|i| i.smooth_scroll_delta().y as f64 * 0.004 + (i.zoom_delta() as f64).ln());
                 if z != 0.0 {
-                    m.zoom(cam, at(p), (-z).exp());
+                    let now = ui.input(|i| i.time);
+                    // Faded layers are passed on the way, so there the aim moves on in time.
+                    let same = d.grip.filter(|g| g.0.distance(p) < 2.0 && now - g.3 < 0.4 && !(d.look.fade && (g.1 - cam.eye()).length() < g.2 * 0.5));
+                    let (p, to, far, _) = same.unwrap_or_else(|| {
+                        let to = m.grip(cam, at(p));
+                        (p, to, (to - cam.eye()).length(), now)
+                    });
+                    d.grip = Some((p, to, far, now));
+                    m.zoom_to(cam, to, (-z).exp());
                 }
+            }
+            if resp.dragged() {
+                d.grip = None;
             }
             if resp.hovered() && !ui.ctx().egui_wants_keyboard_input() {
                 // WASD or arrows move over the wafer, E and Q move closer and away.
@@ -1881,7 +1981,22 @@ impl App {
             ui.spacing_mut().slider_width = 90.0;
             let explode = egui::Slider::new(&mut d.s.scene.explode, 0.0..=1.5).text("Explode").custom_formatter(|v, _| if v == 0.0 { "off".into() } else { format!("{v:.2}") });
             if ui.add(explode).on_hover_text("Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.").changed() {
+                let was = d.s.scene.z_range(mask);
                 d.s.scene.restack();
+                d.grip = None;
+                // Keep the stack in view. Unless the camera was moved in between, start from
+                // the view before, so that pushing the layers together brings it back.
+                let same = |a: &Camera, b: &Camera| (a.eye() - b.eye()).length() < 1e-6 * a.distance && a.azimuth == b.azimuth && a.elevation == b.elevation && a.z_scale == b.z_scale;
+                let (start, was) = d.unexploded.filter(|u| same(&u.2, &d.cam)).map_or((d.cam, was), |u| (u.0, u.1));
+                let m = Mover {
+                    sc: &d.s.scene,
+                    mask,
+                    size: (rect.width() as f64, rect.height() as f64),
+                    cut: d.plane.map(|p| (p, &d.section3)),
+                    look: d.look,
+                };
+                d.cam = m.follow_stack(&start, was);
+                d.unexploded = Some((start, was, d.cam));
             }
         });
         let r = egui::Rect::from_min_size(rect.right_top() + Vec2::new(-232.0, 4.0), Vec2::new(228.0, 24.0));
@@ -1905,28 +2020,55 @@ impl App {
 /// wheel zooms; the image is rendered on the CPU, coarsely while it moves.
 fn real_view(d: &mut Doc, ui: &mut egui::Ui, rect: egui::Rect, resp: &egui::Response, rs: &egui_wgpu::RenderState) {
     use litho_core::shot::ShotOpts;
-    if d.real.is_none() {
-        // Made once, in the background, so the window stays responsive.
-        if let Some(rx) = &d.real_job {
-            if let Ok(r) = rx.try_recv() {
-                d.real = Some(r);
-                d.real_job = None;
+    // Made in the background, so the window stays responsive, and again when another cell is
+    // opened or the stack changes.
+    if let Some(rx) = &d.real_job {
+        match rx.try_recv() {
+            Ok(mut r) => {
+                if let Some(old) = &d.real {
+                    (r.spin, r.tilt, r.turn, r.zoom, r.vivid, r.turning) = (old.spin, old.tilt, old.turn, old.zoom, old.vivid, old.turning);
+                }
+                (d.real, d.real_job) = (Some(r), None);
             }
-        } else {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let (sc, ctx) = (d.s.scene.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(Real::new(&sc));
-                ctx.request_repaint();
-            });
-            d.real_job = Some(rx);
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(_) => (d.real_job, d.real_failed) = (None, true),
         }
-        if d.real.is_none() {
-            let paint = ui.painter_at(rect);
-            paint.rect_filled(rect, 0.0, Color32::from_rgb(12, 13, 18));
-            paint.text(rect.center(), Align2::CENTER_CENTER, "Preparing the die shot…", FontId::proportional(15.0), Color32::from_gray(200));
-            return;
-        }
+    }
+    let sc = &d.s.scene;
+    let stack = sc.tech.layers.iter().map(|l| format!("{} {:?} {} {:?} {:?} {}", l.id, l.kind, l.thickness, l.formula, l.place, l.gds.join(","))).collect::<String>();
+    let key = (d.s.top, stack);
+    if d.real_key.0 != key.0 {
+        d.real = None;
+    }
+    if d.real_key != key && d.real_job.is_none() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (sc, ctx) = (sc.clone(), ui.ctx().clone());
+        std::thread::spawn(move || {
+            // Wakes the window also when this fails.
+            struct Wake(egui::Context);
+            impl Drop for Wake {
+                fn drop(&mut self) {
+                    self.0.request_repaint();
+                }
+            }
+            let wake = Wake(ctx);
+            let r = Real::new(&sc);
+            let _ = tx.send(r);
+            drop(tx);
+            drop(wake);
+        });
+        (d.real_job, d.real_key, d.real_failed) = (Some(rx), key, false);
+    }
+    if d.real.is_none() {
+        let paint = ui.painter_at(rect);
+        paint.rect_filled(rect, 0.0, Color32::from_rgb(12, 13, 18));
+        let text = if d.real_failed { "The die shot could not be made" } else { "Preparing the die shot…" };
+        paint.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), Color32::from_gray(200));
+        let bar = egui::Rect::from_min_size(rect.left_top() + Vec2::new(36.0, 4.0), Vec2::new(rect.width() - 40.0, 24.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            d.realistic &= !ui.button("Model").on_hover_text("Back to the layer model").clicked();
+        });
+        return;
     }
     let r = d.real.as_mut().unwrap();
     let mut moving = false;
@@ -2137,7 +2279,7 @@ impl Play {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         // Scripts wait while a file is loading, and also run on the start screen.
-        if self.doc.is_some() || self.job.is_none() {
+        if self.applying.is_none() && (self.doc.is_some() || self.job.is_none()) {
             if let Some(p) = &mut self.play {
                 p.next(input);
                 ctx.request_repaint();
@@ -2146,23 +2288,12 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.gpu_errors();
         self.poll();
-        if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())) {
-            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            match (&self.doc, ext.as_str()) {
-                (Some(d), "json") => {
-                    let o = OpenOpts {
-                        tech: Some(p.display().to_string()),
-                        ..Default::default()
-                    };
-                    self.load(d.s.path.clone(), o, &ctx);
-                }
-                (Some(d), e) if !["gds", "gds2", "gdsii", "gz"].contains(&e) => {
-                    let o = OpenOpts { layermap: Some(p), ..Default::default() };
-                    self.load(d.s.path.clone(), o, &ctx);
-                }
-                _ => self.load(p, OpenOpts::default(), &ctx),
-            }
+        self.poll_applied();
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            self.dropped(dropped, &ctx);
         }
         self.shortcuts(&ctx);
         self.map_window(&ctx);
@@ -2180,6 +2311,10 @@ impl eframe::App for App {
                         count(d.flat),
                         count((self.p2.tris + self.p3.tris) as f64)
                     ));
+                    if let Some(why) = &d.nets_off {
+                        ui.separator();
+                        ui.weak("Nets off").on_hover_text(format!("Nets cannot be highlighted: {why}"));
+                    }
                     ui.separator();
                 }
                 ui.add(egui::Label::new(&self.status).truncate());
@@ -2255,6 +2390,42 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// After an error of the graphics card, goes on with less detail and says so.
+    fn gpu_errors(&mut self) {
+        let e = GPU_ERRORS.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+        let Some(first) = e.first() else { return };
+        report(&format!("Graphics errors, not fatal:\n{}", e.join("\n")));
+        self.gpu.recover([&mut self.p2, &mut self.p3]);
+        if let Some(d) = &mut self.doc {
+            (d.real, d.real_job, d.realistic) = (None, None, false);
+            d.real_key = (usize::MAX, String::new());
+            d.mini = None;
+        }
+        self.error = Some(format!("The graphics card reported an error, probably because its memory is full. The views were restarted with less detail.\n\n{}", first.chars().take(400).collect::<String>()));
+    }
+    /// Files dropped on the window: a layout, a stack, a layer map, or several at once.
+    fn dropped(&mut self, files: Vec<PathBuf>, ctx: &egui::Context) {
+        let (mut gds, mut o) = (None, None::<OpenOpts>);
+        for p in files {
+            let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            match ext.as_str() {
+                "gds" | "gds2" | "gdsii" | "gz" => gds = Some(p),
+                "json" => o.get_or_insert_default().tech = Some(p.display().to_string()),
+                _ => o.get_or_insert_default().layermap = Some(p),
+            }
+        }
+        match (gds, o) {
+            (Some(p), Some(o)) => self.load(p, o, ctx),
+            (Some(p), None) => self.open(p, ctx),
+            (None, Some(o)) if self.doc.is_some() => self.reread(o, ctx),
+            (None, Some(o)) => {
+                let f = o.layermap.clone().or(o.tech.clone().map(PathBuf::from)).unwrap_or_default();
+                self.status = format!("{} is ready. Now open the GDSII file it belongs to, or drop it here", file_name(&f));
+                self.waiting = Some(o);
+            }
+            (None, None) => {}
+        }
+    }
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -2290,6 +2461,7 @@ impl App {
         ctx.request_repaint();
         let idle = self.play.as_ref().is_none_or(|p| p.steps.is_empty());
         let ready = self.doc.is_some() || self.job.is_none();
+        let ready = ready && self.map.as_ref().is_none_or(|m| !m.busy());
         if (idle && ready && !self.p2.pending && !self.p3.pending) || self.error.is_some() {
             self.frames += 1;
             if self.frames == 20 {
@@ -2524,6 +2696,30 @@ fn layer_planes(d: &Doc, paint: &egui::Painter, rect: egui::Rect, mask: u64) {
             paint.rect_filled(egui::Rect::from_min_size(at, g.size()).expand2(Vec2::new(3.0, 1.0)), 3.0, Color32::from_black_alpha(150));
             paint.galley(at, g, text);
         }
+    }
+}
+
+/// Fills `rect` with a section between two heights: silicon, isolation, dielectric and layers.
+fn paint_section(paint: &egui::Painter, rect: egui::Rect, sc: &litho_core::scene::Scene, s: &Section, (lo, hi): (f64, f64), color: impl Fn(usize) -> [u8; 3]) {
+    let x = |t: f64| rect.left() + (t / s.length.max(1e-9) * rect.width() as f64) as f32;
+    let y = |z: f64| rect.bottom() - ((z - lo) / (hi - lo) * rect.height() as f64) as f32;
+    let fill = |z1: f64, c: Color32| {
+        paint.rect_filled(egui::Rect::from_min_max(Pos2::new(rect.left(), y(z1)), rect.right_bottom()), 0.0, c);
+    };
+    paint.rect_filled(rect, 0.0, rgb(litho_core::image::mix(BG, OXIDE, 0.22)));
+    fill(0.0f64.min(hi), rgb(STI));
+    fill((-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+    for b in &s.slabs {
+        paint.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(x(b.t0), y(b.z0)),
+                Pos2::new(x(b.t1).max(x(b.t0) + 0.5), y(b.z0)),
+                Pos2::new(x(b.t1_top).max(x(b.t0_top) + 0.5), y(b.z1)),
+                Pos2::new(x(b.t0_top), y(b.z1)),
+            ],
+            rgb(color(sc.solids[b.solid].layer)),
+            egui::Stroke::NONE,
+        ));
     }
 }
 

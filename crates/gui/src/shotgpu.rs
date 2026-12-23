@@ -76,6 +76,7 @@ pub struct ShotGpu {
     vbuf: wgpu::Buffer,
     base: U,
     target: Option<Target>,
+    rs: egui_wgpu::RenderState,
     /// Size of the die box: width, height, thickness, um.
     pub dims: [f64; 3],
 }
@@ -253,7 +254,7 @@ impl ShotGpu {
         for (i, l) in shot.layers.iter().enumerate().take(12) {
             base.tint[i] = [f(l.tint[0]), f(l.tint[1]), f(l.tint[2]), if l.metal { 1.0 } else { 0.0 }];
         }
-        ShotGpu { pipe, bind, ubuf, vbuf, base, target: None, dims: [shot.size[0], shot.size[1], shot.thickness] }
+        ShotGpu { pipe, bind, ubuf, vbuf, base, target: None, rs: rs.clone(), dims: [shot.size[0], shot.size[1], shot.thickness] }
     }
 
     /// Draws the die and returns the picture as an egui texture.
@@ -338,6 +339,14 @@ impl ShotGpu {
             None => r.register_native_texture(&rs.device, &resolve, wgpu::FilterMode::Linear),
         };
         self.target = Some(Target { size, msaa: mk(COLOR, SAMPLES, none), depth: mk(DEPTH, SAMPLES, none), resolve, id });
+    }
+}
+
+impl Drop for ShotGpu {
+    fn drop(&mut self) {
+        if let Some(t) = &self.target {
+            self.rs.renderer.write().free_texture(&t.id);
+        }
     }
 }
 

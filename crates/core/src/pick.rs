@@ -378,14 +378,37 @@ impl Mover<'_> {
         cam.distance = (p - eye).dot(cam.basis().2).max(1e-3);
         cam.target = eye + cam.basis().2 * cam.distance;
     }
-    /// Keeps the centre of the view over the layout and the camera above the wafer.
-    pub fn limit(&self, cam: &mut Camera) {
+    /// Corners of the box that holds the layout.
+    fn bounds(&self, cam: &Camera) -> (DVec3, DVec3) {
         let e = self.sc.extent().scale(self.sc.dbu());
         let z = self.sc.z_range(self.mask);
-        cam.target.x = cam.target.x.clamp(e.x0, e.x1);
-        cam.target.y = cam.target.y.clamp(e.y0, e.y1);
-        cam.target.z = cam.target.z.max((z.0 + self.sc.tech.substrate) * cam.z_scale).min(z.1.max(0.0) * cam.z_scale);
+        let lo = DVec3::new(e.x0, e.y0, (z.0 + self.sc.tech.substrate) * cam.z_scale);
+        (lo, DVec3::new(e.x1, e.y1, z.1.max(0.0) * cam.z_scale).max(lo))
+    }
+    /// Keeps the centre of the view over the layout and the camera above the wafer.
+    pub fn limit(&self, cam: &mut Camera) {
         cam.elevation = cam.elevation.clamp(if self.cut.is_some() { MIN_ELEVATION_CUT } else { MIN_ELEVATION }, 89.9);
+        let (lo, hi) = self.bounds(cam);
+        if cam.target.clamp(lo, hi) == cam.target {
+            return;
+        }
+        // Sliding the centre along the line of sight leaves the picture as it is. Only when
+        // that line misses the layout does the camera have to move.
+        let (eye, f) = (cam.eye(), cam.basis().2);
+        let (mut from, mut to) = (1e-3, f64::INFINITY);
+        for i in 0..3 {
+            if f[i].abs() > 1e-12 {
+                let (a, b) = ((lo[i] - eye[i]) / f[i], (hi[i] - eye[i]) / f[i]);
+                (from, to) = (a.min(b).max(from), a.max(b).min(to));
+            } else if eye[i] < lo[i] || eye[i] > hi[i] {
+                to = f64::NEG_INFINITY;
+            }
+        }
+        if from <= to {
+            cam.distance = cam.distance.clamp(from, to);
+            cam.target = eye + f * cam.distance;
+        }
+        cam.target = cam.target.clamp(lo, hi);
     }
     pub fn orbit(&self, cam: &mut Camera, dx: f64, dy: f64) {
         cam.azimuth -= dx * 0.35;
@@ -405,7 +428,22 @@ impl Mover<'_> {
     }
     /// Scales the distance to the surface under the cursor by `k`.
     pub fn zoom(&self, cam: &mut Camera, at: (f64, f64), k: f64) {
-        let p = self.anchor(cam, at);
+        let p = self.grip(cam, at);
+        self.zoom_to(cam, p, k);
+    }
+    /// The point a zoom at the cursor heads for. One turn of the wheel lasts many frames and
+    /// must keep this point: what is under the cursor can change from a wire to a layer far
+    /// below it with every frame, above all in the exploded view, and the speed with it.
+    pub fn grip(&self, cam: &mut Camera, at: (f64, f64)) -> DVec3 {
+        self.settle(cam);
+        self.limit(cam);
+        // Beside the layout, its nearest part: heading for empty space would lose sight of it.
+        let (lo, hi) = self.bounds(cam);
+        self.pick(cam, at).unwrap_or_else(|| (cam.eye() + self.ray(cam, at) * cam.distance).clamp(lo, hi))
+    }
+    /// Scales the distance to `p` by `k`, and with it the distance to the orbit centre, so
+    /// the camera moves along one straight line.
+    pub fn zoom_to(&self, cam: &mut Camera, p: DVec3, k: f64) {
         let eye = cam.eye();
         let e = self.sc.extent();
         let z = self.sc.z_range(self.mask);
@@ -419,8 +457,55 @@ impl Mover<'_> {
         let fwd = cam.basis().2;
         cam.distance = (cam.distance * k).max(1e-3);
         cam.target = p + (eye - p) * k + fwd * cam.distance;
-        self.settle(cam);
         self.limit(cam);
+    }
+    /// The camera for a stack that has grown or shrunk since `start`, when it spanned the
+    /// heights `was` (um): what stood on the visible part of the wafer stays in view. The
+    /// chip moves down (or up) as far as that takes, and away only when it no longer fits.
+    pub fn follow_stack(&self, start: &Camera, was: (f64, f64)) -> Camera {
+        let mut cam = *start;
+        let (eye, (r, u, f)) = (start.eye(), start.basis());
+        let e = self.sc.extent().scale(self.sc.dbu());
+        // The part of the wafer in view, at the height of the orbit centre.
+        let (w, h) = self.size;
+        let mut seen = Rect::EMPTY;
+        for (x, y) in [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            let ray = self.ray(start, (x * w, y * h));
+            let t = (start.target.z - eye.z) / ray.z;
+            let p = eye + ray * if ray.z < -1e-6 && t > 0.0 { t.min(start.distance * 1e3) } else { start.distance * 1e3 };
+            seen.add(p.x, p.y);
+        }
+        let mut seen = seen.intersect(&e);
+        if seen.is_empty() {
+            seen = Rect::new(start.target.x, start.target.y, start.target.x, start.target.y);
+        }
+        // How far the corners reach beyond a side of the view with slope `t`: the camera has
+        // to move that far sideways, less `t` for each step back.
+        let beyond = |z: (f64, f64), side: DVec3, t: f64| {
+            let mut most = f64::NEG_INFINITY;
+            for x in [seen.x0, seen.x1] {
+                for y in [seen.y0, seen.y1] {
+                    for z in [z.0, z.1] {
+                        let v = DVec3::new(x, y, z * start.z_scale) - eye;
+                        most = most.max(v.dot(side) - t * v.dot(f));
+                    }
+                }
+            }
+            most
+        };
+        // Room for the controls above and the hint below. What was outside at first may stay so.
+        let t = (start.fov_y.to_radians() * 0.5).tan();
+        let inset = |px: f64| t * (1.0 - 2.0 * px / h).max(0.6);
+        let now = self.sc.z_range(self.mask);
+        let need = |side: DVec3, t: f64| beyond(now, side, t) - beyond(was, side, t).max(0.0);
+        let (top, bottom, wide) = (inset(44.0), inset(30.0), t * w / h * 0.94);
+        let (a, b, c, d) = (need(u, top), need(-u, bottom), need(r, wide), need(-r, wide));
+        let back = ((a + b) / (top + bottom)).max((c + d) / (2.0 * wide)).max(0.0);
+        // The smallest move that satisfies both sides.
+        let slide = |a: f64, b: f64| if a > 0.0 { a } else if b > 0.0 { -b } else { 0.0 };
+        cam.target += u * slide(a - top * back, b - bottom * back) + r * slide(c - wide * back, d - wide * back) - f * back;
+        self.limit(&mut cam);
+        cam
     }
 }
 
@@ -475,6 +560,84 @@ mod tests {
                 assert!(cam.elevation >= MIN_ELEVATION);
                 assert!(cam.eye().z > if look.trench { 0.0 } else { -sc.tech.sti() }, "{:?}", cam.eye());
                 assert!(cam.target.x >= e.x0 && cam.target.x <= e.x1 && cam.target.y >= e.y0 && cam.target.y <= e.y1);
+            }
+        }
+    }
+
+    /// Turning the wheel moves the picture evenly: no frame moves the camera much further,
+    /// or in another direction, than the frame before it.
+    #[test]
+    fn zoom_is_smooth_when_exploded() {
+        let (mut s, _) = setup();
+        for explode in [0.0, 0.6, 1.5] {
+            s.scene.explode = explode;
+            s.scene.restack();
+            let sc = &s.scene;
+            let mask = sc.visible_mask(false);
+            let m = Mover { sc, mask, size: (900.0, 600.0), cut: None, look: Look { fade: false, trench: true } };
+            let mut worst = 0.0f64;
+            for (i, k) in [0.97, 1.03].into_iter().cycle().take(40).enumerate() {
+                let start = Camera::fit(&sc.extent().scale(1e-3), sc.z_range(mask), 30.0, 10.0 + i as f64 * 2.0, 1.0, 1.5);
+                let at = ((i * 97 % 800) as f64 - 400.0, (i * 61 % 560) as f64 - 280.0);
+                let mut cam = start;
+                if k > 1.0 {
+                    m.zoom(&mut cam, at, 0.2);
+                }
+                let p = m.grip(&mut cam, at);
+                let mut last: Option<DVec3> = None;
+                for _ in 0..40 {
+                    let eye = cam.eye();
+                    m.zoom_to(&mut cam, p, k);
+                    let step = cam.eye() - eye;
+                    if let Some(l) = last.filter(|l| l.length() > 1e-3) {
+                        worst = worst.max((step - l * k).length() / l.length());
+                    }
+                    last = Some(step);
+                }
+            }
+            assert!(worst < 0.1, "exploded by {explode}: {worst}");
+        }
+    }
+
+    /// Exploding keeps the whole stack in view, evenly, and going back restores the view.
+    #[test]
+    fn exploding_keeps_the_stack_in_view() {
+        let (mut s, _) = setup();
+        let size = (900.0, 600.0);
+        for (elevation, closer) in [(10.0, 1.0), (35.0, 1.0), (89.9, 1.0), (35.0, 0.2)] {
+            s.scene.explode = 0.0;
+            s.scene.restack();
+            let mask = s.scene.visible_mask(false);
+            let was = s.scene.z_range(mask);
+            let e = s.scene.extent().scale(1e-3);
+            let mut start = Camera::fit(&e, was, 30.0, elevation, 1.0, 1.5);
+            start.distance *= closer;
+            let mut last = start;
+            let mut step = 0.0;
+            for i in 0..=75 {
+                s.scene.explode = i as f64 * 0.02;
+                s.scene.restack();
+                let sc = &s.scene;
+                let m = Mover { sc, mask, size, cut: None, look: Look::default() };
+                let cam = m.follow_stack(&start, was);
+                if i == 0 {
+                    assert!((cam.eye() - start.eye()).length() < 1e-9);
+                }
+                let moved = (cam.eye() - last.eye()).length();
+                assert!(moved < step * 2.0 + e.w() * 0.08, "{elevation} {closer} {i}: {step} {moved}");
+                (step, last) = (moved, cam);
+                // The column over the middle of the view, or the whole chip.
+                let z = sc.z_range(mask);
+                let (r, u, f) = cam.basis();
+                let half = (cam.fov_y.to_radians() * 0.5).tan();
+                let spots = if closer < 1.0 { vec![(start.target.x, start.target.y)] } else { vec![(e.x0, e.y0), (e.x1, e.y0), (e.x1, e.y1), (e.x0, e.y1)] };
+                for (x, y) in spots {
+                    for z in [z.0, z.1] {
+                        let v = DVec3::new(x, y, z) - cam.eye();
+                        let (px, py) = (v.dot(r) / v.dot(f) / half / 1.5, v.dot(u) / v.dot(f) / half);
+                        assert!(v.dot(f) > 0.0 && px.abs() < 1.0 && py.abs() < 1.0, "{elevation} {closer} {i}: {px} {py}");
+                    }
+                }
             }
         }
     }

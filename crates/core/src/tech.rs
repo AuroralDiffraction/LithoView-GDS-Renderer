@@ -8,7 +8,8 @@
 //! Active and implant layers are masks without a body. The silicon consists of the
 //! regions in [`crate::devices`], which [`Tech::complete`] adds to every stack.
 
-use crate::devices::{Code, DERIVED};
+use crate::custom::{computed, Formula, Place, Side, CUSTOM, SILICON};
+use crate::devices::Code;
 use crate::gds::{LayerKey, Library};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ pub enum Kind {
     Pad,
     /// Known or unknown layer without a place in the stack; drawn in 2D only.
     Marker,
+    /// Added by the user: a formula over other layers, placed next to one of them.
+    Custom,
 }
 
 impl Kind {
@@ -62,7 +65,7 @@ impl Kind {
             Kind::Metal | Kind::Mim | Kind::Pad => 0.25,
             Kind::Via => 0.4,
             Kind::Contact => 0.5,
-            Kind::Poly => 0.65,
+            Kind::Poly | Kind::Custom => 0.65,
             _ => 1.0,
         }
     }
@@ -99,6 +102,12 @@ pub struct Layer {
     /// (or stays vertical, when [`sidewall_deg`](Layer::sidewall_deg) is 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etch_depth_um: Option<f64>,
+    /// Added layers: how the shapes follow from other layers, as in `poly and active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula: Option<Formula>,
+    /// Added layers: where the layer sits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
 }
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
@@ -283,6 +292,7 @@ impl Tech {
     /// Adds the p-well and the device regions, which no mask set draws directly.
     pub fn complete(&mut self) {
         self.complete_layers();
+        self.sort_customs();
         for l in &mut self.layers {
             l.glass.get_or_insert(l.kind.glass());
         }
@@ -303,7 +313,7 @@ impl Tech {
                 if id == "gate_oxide" {
                     l.thickness = self.gate_oxide;
                 }
-                let i = self.layers.iter().position(|o| o.kind > l.kind && o.kind != Kind::Marker).unwrap_or(self.layers.len());
+                let i = self.layers.iter().position(|o| o.kind > l.kind && !matches!(o.kind, Kind::Marker | Kind::Custom)).unwrap_or(self.layers.len());
                 self.layers.insert(i, l);
             }
         }
@@ -389,6 +399,35 @@ impl Tech {
         Ok((t, unknown))
     }
 
+    /// This stack with all layer assignments replaced. Generic ids that it lacks extend it,
+    /// while thicknesses and colours of existing layers, and added layers, are kept.
+    pub fn assigned(&self, assign: &[(LayerKey, Option<String>)]) -> Result<Tech> {
+        let mut old = self.portable();
+        let entry = |(k, id): &(LayerKey, Option<String>)| id.as_ref().map(|id| MapEntry { name: id.clone(), purpose: String::new(), key: *k });
+        let rows: Vec<MapEntry> = assign.iter().filter_map(entry).collect();
+        let mut t = if rows.iter().all(|r| old.index(&r.name).is_some()) {
+            old
+        } else {
+            let mut t = Tech::from_map(&rows, None)?.0;
+            for l in &mut t.layers {
+                if let Some(i) = old.index(&l.id) {
+                    *l = old.layers[i].clone();
+                }
+            }
+            (t.gate_oxide, t.mim_dielectric, t.substrate) = (old.gate_oxide, old.mim_dielectric, old.substrate);
+            (t.die_thickness, t.die_to_scale, t.translucent) = (old.die_thickness, old.die_to_scale, old.translucent);
+            t.bare_active = old.bare_active.take();
+            t.layers.extend(old.layers.into_iter().filter(|l| l.formula.is_some()));
+            t
+        };
+        t.layers.iter_mut().for_each(|l| l.gds.clear());
+        for r in &rows {
+            t.add_mapping(&r.name, &format!("{}/{}", r.key.0, r.key.1))?;
+        }
+        t.sort_customs();
+        Ok(t)
+    }
+
     /// Adds `layer/datatype` to the generic layer `id` and removes it from any other.
     /// A MiM layer is created on demand.
     pub fn add_mapping(&mut self, id: &str, key: &str) -> Result<()> {
@@ -404,6 +443,9 @@ impl Tech {
                     bail!("no generic layer {id} in stack {}; it has {ids:?}", self.name)
                 }
             }
+        }
+        if self.index(&id).is_some_and(|i| self.layers[i].formula.is_some()) {
+            bail!("{id} is computed by its formula; put {key} into the formula instead");
         }
         if self.index(&id).is_some_and(|i| self.layers[i].kind.derived()) {
             bail!("{id} is computed from the active, implant, well and poly masks; assign {key} to one of those");
@@ -499,12 +541,15 @@ impl Tech {
     /// The stack without layers that belong to one particular file.
     pub fn portable(&self) -> Tech {
         let mut t = self.clone();
-        t.layers.retain(|l| l.kind != Kind::Marker);
+        t.layers.retain(|l| l.kind != Kind::Marker || l.formula.is_some());
         t
     }
 
     /// Layer index for a GDS layer.
     pub fn lookup(&self, key: LayerKey) -> Option<usize> {
+        if key.0 == CUSTOM {
+            return Some(key.1 as usize).filter(|&i| self.layers.get(i).is_some_and(|l| l.formula.is_some()));
+        }
         self.layers.iter().position(|l| l.gds.iter().any(|g| parse_key(g) == Some(key)))
     }
 
@@ -537,6 +582,10 @@ impl Tech {
             if !(l.thickness > 0.0 && l.thickness.is_finite()) {
                 bail!("layer {} needs a positive thickness", l.id);
             }
+            // An added layer lies beside the process order, next to its anchor.
+            if l.kind == Kind::Custom {
+                continue;
+            }
             let ok = match l.kind {
                 // The front end follows the declaration order of `Kind`.
                 k if k <= Kind::Poly => prev.is_none_or(|p| p.kind <= k),
@@ -560,6 +609,7 @@ impl Tech {
             metal_seen |= l.kind == Kind::Metal;
             prev = Some(l);
         }
+        self.check_customs()?;
         if self.solids().len() > MAX_SOLIDS {
             bail!("too many layers; the limit is {MAX_SOLIDS} bodies");
         }
@@ -585,8 +635,21 @@ impl Tech {
             Kind::Well | Kind::DeepWell => Some(Lift::Wells),
             Kind::Diffusion | Kind::Channel | Kind::GateOxide | Kind::Poly => Some(Lift::Devices),
             Kind::Metal | Kind::Mim | Kind::Pad => Some(Lift::Layer(layer)),
+            Kind::Custom => {
+                let (p, a) = self.anchor(layer)?;
+                match self.lift(a) {
+                    Some(Lift::Layer(_)) if p.side != Side::Level => Some(Lift::Layer(layer)),
+                    None => Some(Lift::Layer(layer)),
+                    same => same,
+                }
+            }
             _ => None,
         }
+    }
+    /// The layer an added layer is placed at. `None` stands for the silicon.
+    fn anchor(&self, layer: usize) -> Option<(&Place, usize)> {
+        let p = self.layers[layer].place.as_ref().filter(|p| p.of != SILICON)?;
+        self.index(&p.of).filter(|&a| !self.layers[a].kind.flat()).map(|a| (p, a))
     }
     /// Groups that rise, bottom first: wells, transistors, then the back end in stack order.
     /// Only groups with bodies in `solids` count.
@@ -650,6 +713,11 @@ impl Tech {
         let mut z = poly_top;
         let mut floor = (0.0, None::<usize>);
         let mut mim: Option<(f64, usize)> = None;
+        // Added layers make the dielectric they lie in thick enough to hold them.
+        let up = |i: Option<usize>| self.room(i, 0).0;
+        let down = |i: usize| self.layers[i..].iter().position(|l| l.kind == Kind::Metal).map_or(0.0, |k| self.room(Some(i + k), 0).1);
+        let hold = |top: f64, base: f64, room: f64| if room > 1e-9 { top.max(base + room + 0.05) } else { top };
+        let mut below: Option<usize> = None;
         for (i, l) in self.layers.iter().enumerate() {
             let t = l.thickness;
             let mut push = |z0: f64, z1: f64, on: Option<usize>| out.push(body(l, i, z0, z1, on, Part::Body));
@@ -669,16 +737,19 @@ impl Tech {
                 Kind::GateOxide => push(0.0, oxide, None),
                 Kind::Poly => push(oxide, oxide + t, None),
                 Kind::Contact => {
-                    push(0.0, poly_top + t, None);
+                    let d = down(i);
+                    let top = hold(hold(poly_top + t, poly_top, poly.map_or(0.0, |p| up(Some(p))) + d), 0.0, up(None) + d);
+                    push(0.0, top, None);
                     if let Some(p) = poly {
-                        push(poly_top, poly_top + t, Some(p));
+                        push(poly_top, top, Some(p));
                     }
-                    z = poly_top + t;
+                    z = top;
                 }
                 Kind::Metal => {
                     push(z, z + t, None);
                     z += t;
                     floor = (z, None);
+                    below = Some(i);
                     mim = None;
                 }
                 Kind::Mim => {
@@ -687,7 +758,11 @@ impl Tech {
                 }
                 Kind::Via => {
                     // The dielectric always clears the capacitor plate inside it.
-                    let top = (z + t).max(mim.map_or(0.0, |m| m.0 + 0.05));
+                    let d = down(i);
+                    let mut top = hold((z + t).max(mim.map_or(0.0, |m| m.0 + 0.05)), floor.0, below.map_or(0.0, |b| up(Some(b))) + d);
+                    if let Some(m) = mim {
+                        top = hold(top, m.0, up(Some(m.1)) + d);
+                    }
                     push(floor.0, top, None);
                     if let Some((zm, m)) = mim {
                         push(zm, top, Some(m));
@@ -695,8 +770,25 @@ impl Tech {
                     z = top;
                 }
                 Kind::Pad => push(z, z + t, None),
-                Kind::Active | Kind::Implant | Kind::Marker => push(0.0, 0.0, None),
+                Kind::Active | Kind::Implant | Kind::Marker | Kind::Custom => push(0.0, 0.0, None),
             }
+        }
+        // Added layers follow once every anchor has its height, anchors first.
+        let mut todo: Vec<usize> = (0..self.layers.len()).filter(|&i| self.layers[i].kind == Kind::Custom).collect();
+        while !todo.is_empty() {
+            let k = todo.iter().position(|&i| self.anchor(i).is_none_or(|(_, a)| !todo.contains(&a))).unwrap_or(0);
+            let i = todo.remove(k);
+            let l = &self.layers[i];
+            let at = |a: usize| out.iter().find(|s| s.layer == a && s.lands_on.is_none() && s.part == Part::Body).map(|s| (s.z0, s.z1));
+            let (z0, z1) = self.anchor(i).and_then(|(_, a)| at(a)).unwrap_or((0.0, 0.0));
+            let t = l.thickness;
+            let (a, b) = match l.place.as_ref().map_or(Side::Above, |p| p.side) {
+                Side::Above => (z1, z1 + t),
+                Side::Level => (z0, z0 + t),
+                Side::Below => (z0 - t, z0),
+            };
+            let s = out.iter().position(|s| s.layer == i).unwrap();
+            out[s] = body(l, i, a, b, None, Part::Body);
         }
         out
     }
@@ -758,14 +850,13 @@ impl Tech {
     pub fn add_markers(&mut self, lib: &Library, visible: bool, names: &[MapEntry]) -> usize {
         let mut dropped = 0;
         let mut n = self.solids().len();
-        for (i, (k, _)) in lib.layer_counts().into_iter().filter(|(k, _)| k.0 != DERIVED && self.lookup(*k).is_none()).collect::<Vec<_>>().into_iter().enumerate() {
+        for (i, (k, _)) in lib.layer_counts().into_iter().filter(|(k, _)| !computed(*k) && self.lookup(*k).is_none()).collect::<Vec<_>>().into_iter().enumerate() {
             if n >= MAX_SOLIDS {
                 dropped += 1;
                 continue;
             }
             n += 1;
-            let h = (i as f32 * 0.618_034).fract();
-            let c = hsv(h, 0.45, 0.85);
+            let c = marker_color(i);
             self.layers.push(Layer {
                 id: format!("gds_{}_{}", k.0, k.1),
                 name: match names.iter().find(|n| n.key == k) {
@@ -781,10 +872,17 @@ impl Tech {
                 glass: None,
                 sidewall_deg: 0.0,
                 etch_depth_um: None,
+                formula: None,
+                place: None,
             });
         }
         dropped
     }
+}
+
+/// Pale colours for layers outside the stack.
+fn marker_color(i: usize) -> [u8; 3] {
+    hsv((i as f32 * 0.618_034).fract(), 0.45, 0.85)
 }
 
 fn hsv(h: f32, s: f32, v: f32) -> [u8; 3] {
@@ -890,8 +988,13 @@ pub fn canonical(name: &str) -> Option<String> {
 fn default_layer(id: &str) -> Option<Layer> {
     use Kind::*;
     // Standard Virtuoso colours, assigned as in the display.drf of the NCSU design kit.
-    // That file stops at metal 4; higher metals use further colours of the same palette.
-    const METALS: [&str; 8] = ["#39bfff", "#ff00ff", "#333399", "#ffe6bf", "#00ffff", "#d9cc00", "#ffbff2", "#e61f0d"];
+    // That file stops at metal 4; higher metals use further colours of the same palette, and
+    // from metal 9 on colours chosen to differ from all of these.
+    const METALS: [&str; 20] = [
+        "#39bfff", "#ff00ff", "#333399", "#ffe6bf", "#00ffff", "#d9cc00", "#ffbff2", "#e61f0d", "#7a5cff", "#66ff66", "#a35200", "#0066ff", "#b3006b", "#8cb300",
+        "#ff9999", "#007a7a", "#c8a2ff", "#ff6a00", "#b8f2d0", "#8c5c73",
+    ];
+    let metal_color = |n: usize| METALS[(n - 1) % METALS.len()];
     let num = |p: &str| id.strip_prefix(p).and_then(|r| r.parse::<usize>().ok());
     let (name, kind, t, color, visible) = match id {
         "dnwell" => ("Deep N-well".into(), DeepWell, 1.6, "#9900e6", true),
@@ -916,9 +1019,9 @@ fn default_layer(id: &str) -> Option<Layer> {
         "pad" => ("Pad opening".into(), Pad, 0.6, "#ffffff", false),
         _ => {
             if let Some(n) = num("met") {
-                (format!("Metal {n}"), Metal, if n <= 2 { 0.36 } else { 0.6 }, METALS[(n - 1) % 8], true)
+                (format!("Metal {n}"), Metal, if n <= 2 { 0.36 } else { 0.6 }, metal_color(n), true)
             } else if let Some(n) = num("via") {
-                (format!("Via {n}"), Via, 0.4, METALS[n % 8], true)
+                (format!("Via {n}"), Via, 0.4, metal_color(n + 1), true)
             } else if let Some(n) = num("mim") {
                 (format!("MiM plate on metal {n}"), Mim, 0.15, "#ff8000", true)
             } else {
@@ -938,6 +1041,8 @@ fn default_layer(id: &str) -> Option<Layer> {
         glass: Some(kind.glass()),
         sidewall_deg: 0.0,
         etch_depth_um: None,
+        formula: None,
+        place: None,
     })
 }
 

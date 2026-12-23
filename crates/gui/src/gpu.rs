@@ -32,6 +32,11 @@ fn depth_format(d: &wgpu::Device) -> wgpu::TextureFormat {
 const SAMPLES: u32 = 4;
 const PAGE_VERTS: u64 = 3 << 20;
 const PAGE_IDX: u64 = 8 << 20;
+/// Pages kept at most, 128 MB each. When they are full, all are dropped and what is in view
+/// is meshed again.
+const MAX_PAGES: usize = 48;
+/// Seconds between two such clean-ups. A view that needs more than all pages keeps boxes.
+const CLEANUP: f64 = 2.0;
 /// Polygons meshed per frame and pane before the rest is left for the next frame.
 const MESH_BUDGET: usize = 150_000;
 const TRI_BUDGET: usize = 40_000_000;
@@ -180,6 +185,10 @@ pub struct Gpu {
     /// Index of each cell's first chunk in `meshes`.
     first: Vec<usize>,
     meshes: Vec<Option<ChunkMesh>>,
+    max_pages: usize,
+    /// No page is left for a mesh that is in view.
+    full: bool,
+    cleaned: Instant,
 }
 
 /// Exploded view: colour of the layer planes, and how far they reach past the layout as a
@@ -342,6 +351,29 @@ impl Gpu {
             pages: vec![],
             first: vec![],
             meshes: vec![],
+            max_pages: MAX_PAGES,
+            full: false,
+            cleaned: Instant::now(),
+        }
+    }
+
+    /// Drops all meshes; those in view are made again.
+    fn forget(&mut self) {
+        self.pages.clear();
+        self.meshes.iter_mut().for_each(|m| *m = None);
+        (self.full, self.cleaned) = (false, Instant::now());
+    }
+
+    /// After the graphics card reported an error, most likely that its memory is full: starts
+    /// again with at most half of the meshes.
+    pub fn recover(&mut self, panes: [&mut Pane; 2]) {
+        self.max_pages = (self.pages.len().min(self.max_pages) / 2).max(2);
+        self.forget();
+        for p in panes {
+            p.invalidate();
+            if let Some(t) = &mut p.target {
+                t.size = (0, 0);
+            }
         }
     }
 
@@ -384,9 +416,10 @@ impl Gpu {
     /// but not for thickness, colour or visibility.
     pub fn reset(&mut self, sc: &Scene) {
         self.pages.clear();
+        self.full = false;
         self.first.clear();
         let mut n = 0;
-        for c in &sc.cells {
+        for c in sc.cells.iter() {
             self.first.push(n);
             n += c.chunks.len();
         }
@@ -401,6 +434,10 @@ impl Gpu {
             let max = rs.device.limits().max_buffer_size;
             let (cv, ci) = (PAGE_VERTS.max(nv) * size_of::<GpuVertex>() as u64, PAGE_IDX.max(ni) * 4);
             if cv > max || ci > max {
+                return None;
+            }
+            if self.pages.len() >= self.max_pages {
+                self.full = true;
                 return None;
             }
             let mk = |size, usage| {
@@ -473,7 +510,11 @@ impl Gpu {
                 first_index: 0,
                 parts: vec![],
             };
-            self.meshes[slot] = Some(self.upload(rs, m).unwrap_or(empty));
+            let up = self.upload(rs, m);
+            if self.full {
+                break;
+            }
+            self.meshes[slot] = Some(up.unwrap_or(empty));
         }
         take < want.len()
     }
@@ -662,6 +703,9 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn frame(&mut self, rs: &egui_wgpu::RenderState, p: &mut Pane, sc: &Scene, view: &impl View, mask: u64, size: (u32, u32), bg: [u8; 3], origin: (f64, f64), g: Globals, min_px: f64, plain: Option<(Plains, u64)>) -> egui::TextureId {
         let flat = plain.is_none();
+        if self.full && self.cleaned.elapsed().as_secs_f64() > CLEANUP {
+            self.forget();
+        }
         let mut col = Collect {
             sc,
             gpu_first: &self.first,
@@ -679,9 +723,9 @@ impl Gpu {
         walk(sc, view, mask, min_px * p.coarse * p.drawn, &mut col);
         let Collect { mut buckets, boxes, missing, .. } = col;
         let boxes = boxes.concat(); // ordered by solid
-        p.streaming = !missing.is_empty();
+        p.streaming = !missing.is_empty() && !self.full;
         p.pending = p.streaming || p.drawn > 1.0;
-        if !missing.is_empty() {
+        if p.streaming {
             self.stream_in(rs, sc, &missing);
         }
         // Pages are bound as few times as possible.

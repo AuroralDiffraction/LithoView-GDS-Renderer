@@ -9,11 +9,14 @@
 pub mod blocks;
 pub mod cpu2d;
 pub mod cpu3d;
+pub mod crop;
+pub mod custom;
 pub mod devices;
 pub mod export;
 pub mod gds;
 pub mod geom;
 pub mod html;
+pub mod identify;
 pub mod image;
 pub mod labels;
 pub mod mesh;
