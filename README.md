@@ -132,6 +132,8 @@ The die turns slowly by itself, on a speed curve: about 10° per second with the
 
 In the desktop viewer, press *Realistic* at the top of the 3D pane. The material maps (the visible share of each layer, edges, pads, gratings and film colours) are made once in the background; the die is then shaded on the GPU with the same model as the HTML page, at full frame rate. *Export* writes the same PNG, GIF and HTML.
 
+For ray-traced studio macro photographs, packaged wirebonded die shots, foundry AlCu + SiO₂ stack renders and calibrated FIB-SEM micrographs from `lithoview shot` and `lithoview export` `.glb` outputs, see [tools/blender/README.md](tools/blender/README.md).
+
 ![The desktop viewer in Realistic mode](docs/gui-realistic.png)
 
 ## Use from an AI agent
@@ -311,6 +313,7 @@ LithoView shows the reason and adds it to `%TEMP%\lithoview-crash.txt`. If the g
 | `crates/gui` | GUI and GPU renderer |
 | `assets/tech` | Process stacks |
 | `assets/web` | HTML viewer and bundled three.js (MIT) |
+| `tools/blender` | Optional Blender Cycles scripts for ray-traced die shots, 3D stack close-ups, wirebonded packages and SEM micrographs |
 
 ```powershell
 cargo test --workspace
