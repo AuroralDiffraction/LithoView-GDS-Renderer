@@ -4,3 +4,5 @@
 /samples/*.gds.gz
 *.glb
 /samples/*.layermap
+__pycache__/
+*.pyc
